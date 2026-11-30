@@ -30,22 +30,21 @@ _TRANSIENT_STATUSES: frozenset[str] = frozenset(
 class OstiClient:
     """Single client for the Materials Project DOI workflow.
 
-    A thin wrapper over :class:`elinkapi.Elink` that holds the Materials Project
-    conventions. It owns no state store: where minted DOIs are persisted is left to each pipeline.
+    A thin wrapper over `elinkapi.Elink` that holds the Materials Project conventions.
+    It owns no state store: where minted DOIs are persisted is left to each pipeline.
 
     Attributes:
-        _elink: The wrapped E-Link client, or ``None`` if not configured.
+        elink: The wrapped E-Link client.
     """
 
-    def __init__(self, elink: Elink | None = None) -> None:
+    def __init__(self, elink: Elink) -> None:
         """Wrap an already-constructed E-Link client.
 
         Args:
-            elink: The :class:`elinkapi.Elink` client to operate through. Prefer
-                :meth:`for_review` / :meth:`for_production` unless you need to supply a
-                custom client (e.g. in tests).
+            elink: The `elinkapi.Elink` client to operate through. Prefer `for_review`
+            or `for_production` unless you need to supply a custom client (e.g. in tests).
         """
-        self._elink: Elink | None = elink
+        self.elink: Elink = elink
 
     @classmethod
     def for_review(cls, settings: ElinkSettings | None = None) -> "OstiClient":
@@ -89,20 +88,6 @@ class OstiClient:
             The assembled :class:`OstiClient`.
         """
         return cls(get_elink_client(review=review, settings=settings))
-
-    @property
-    def elink(self) -> Elink:
-        """The wrapped E-Link client, as an escape hatch for raw API access.
-
-        Raises:
-            RuntimeError: If no E-Link client was configured.
-        """
-        if self._elink is None:
-            raise RuntimeError(
-                "No E-Link client configured; construct with an `elink` "
-                "(e.g. OstiClient.for_review())."
-            )
-        return self._elink
 
     def query_records(self, **params: Any) -> Query:
         """Query E-Link for records matching the given search parameters.
