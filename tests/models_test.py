@@ -166,3 +166,45 @@ def test_contribs_request_accepts_contribs_namespace():
 def test_contribs_request_rejects_non_contribs_namespace(bad):
     with pytest.raises(ValidationError):
         _contribs(site_unique_id=bad)
+
+
+# --- site_unique_id unset is allowed on both templates ----------------------------
+# An explicit None exercises the "unset is allowed" early-return in each template's
+# namespace validator (the field is optional; only a *set* value is constrained).
+
+
+def test_minimum_da_record_allows_unset_site_unique_id():
+    record = MinimumDARecord(title="Core Data", site_unique_id=None)
+    assert record.site_unique_id is None
+
+
+def test_contribs_request_allows_unset_site_unique_id():
+    assert _contribs(site_unique_id=None).site_unique_id is None
+
+
+# --- malformed / malicious site_unique_id rejected by the templates ---------------
+# Injection-flavored payloads and wrong-namespace values must not slip through the
+# per-template namespace enforcement.
+
+_MALICIOUS_IDS = [
+    "contribs:'; DROP TABLE records;--",  # SQL-ish injection in the slug
+    "core-sub:' OR '1'='1",  # core-sub prefix, non-UUID payload
+    "contribs:../../etc/passwd",  # path traversal in the slug
+    "core-sub:",  # prefix only, empty UUID
+    "contribs:",  # prefix only, empty slug
+    "mp-1234\nmp-5678",  # embedded newline (two ids smuggled as one)
+    "contribs:a b",  # space in slug
+    "",  # empty string
+]
+
+
+@pytest.mark.parametrize("bad", _MALICIOUS_IDS)
+def test_minimum_da_record_rejects_malicious_site_unique_id(bad):
+    with pytest.raises(ValidationError):
+        MinimumDARecord(title="Core Data", site_unique_id=bad)
+
+
+@pytest.mark.parametrize("bad", _MALICIOUS_IDS)
+def test_contribs_request_rejects_malicious_site_unique_id(bad):
+    with pytest.raises(ValidationError):
+        _contribs(site_unique_id=bad)

@@ -59,7 +59,9 @@ def test_validate_accepts_each_form(value):
     assert validate_site_unique_id(value) == value
 
 
-@pytest.mark.parametrize("value", ["", "no-namespace", "core-sub:nope", "contribs:bad id"])
+@pytest.mark.parametrize(
+    "value", ["", "no-namespace", "core-sub:nope", "contribs:bad id"]
+)
 def test_validate_rejects_malformed(value):
     with pytest.raises(ValueError):
         validate_site_unique_id(value)
@@ -79,3 +81,57 @@ def test_validate_allowed_subset_rejects_other_namespace():
         validate_site_unique_id("contribs:my_project", allowed={"contribs"})
         == "contribs:my_project"
     )
+
+
+# --- malformed / malicious inputs -------------------------------------------------
+# Injection- and traversal-flavored payloads across all three namespaces must raise.
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "contribs:'; DROP TABLE records;--",  # SQL-ish injection in the slug
+        "contribs:../../etc/passwd",  # path traversal
+        "contribs:a b",  # space in slug
+        "contribs:a\nb",  # embedded newline in slug
+        "core-sub:' OR '1'='1",  # core-sub prefix, non-UUID payload
+        f"core-sub:{_UUID}\n",  # trailing newline after an otherwise valid UUID
+        "core-sub:",  # prefix only, empty UUID
+        "contribs:",  # prefix only, empty slug
+        "mp-1234\nmp-5678",  # two ids smuggled via an embedded newline
+        "mp-1234\r",  # trailing carriage return
+        "  mp-1234  ",  # surrounding whitespace is not trimmed away
+        "MP-1234",  # wrong case for the material prefix
+    ],
+)
+def test_validate_rejects_malicious_inputs(bad):
+    with pytest.raises(ValueError):
+        validate_site_unique_id(bad)
+
+
+def test_contribs_site_id_rejects_injection_payloads():
+    for bad in ["'; DROP TABLE x;--", "../../etc", "a\nb", "a b", "a:b"]:
+        with pytest.raises(ValueError):
+            contribs_site_id(bad)
+
+
+# --- trailing-newline anchoring ---------------------------------------------------
+# The id patterns are anchored with \A...\Z, so a trailing newline (which `$` would
+# admit) is rejected on both the material and contribs paths. A site_unique_id must not
+# carry a trailing newline — it flows into E-Link queries.
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["mp-1234\n", "mvc-7\n", "contribs:my_project\n"],
+)
+def test_validate_rejects_trailing_newline(bad):
+    with pytest.raises(ValueError):
+        validate_site_unique_id(bad)
+
+
+def test_builders_reject_trailing_newline():
+    with pytest.raises(ValueError):
+        material_site_id("mp-1234\n")
+    with pytest.raises(ValueError):
+        contribs_site_id("my_project\n")

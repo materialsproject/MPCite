@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from mp_cite import OstiClient
+from mp_cite.settings import PROD_ENDPOINT, REVIEW_ENDPOINT, ElinkSettings
 
 
 class _FakeQuery:
@@ -180,3 +181,38 @@ def test_update_state_rejected_mid_release(transient):
     with pytest.raises(RuntimeError):
         osti.update_state(42, "submit")
     assert elink.update_calls == []
+
+
+# --- constructors + target property (offline: build client, make no request) -------
+
+
+def _settings() -> ElinkSettings:
+    """Hermetic settings with dummy tokens so no ambient env/.env credentials leak in."""
+    return ElinkSettings(
+        review_api_token="review-token",
+        api_token="prod-token",
+        review_endpoint=REVIEW_ENDPOINT,
+        endpoint=PROD_ENDPOINT,
+    )
+
+
+def test_for_review_targets_review_endpoint():
+    client = OstiClient.for_review(settings=_settings())
+
+    assert isinstance(client, OstiClient)
+    assert client.target == REVIEW_ENDPOINT
+    assert client.elink.token == "review-token"
+
+
+def test_for_production_targets_production_endpoint():
+    """for_production builds a prod-pointed client — construction only, never submits."""
+    client = OstiClient.for_production(settings=_settings())
+
+    assert client.target == PROD_ENDPOINT
+    assert client.elink.token == "prod-token"
+
+
+def test_target_property_delegates_to_elink():
+    # The property is a thin pass-through to the wrapped client's target.
+    elink = SimpleNamespace(target="https://example.test/elink2api/")
+    assert OstiClient(elink).target == "https://example.test/elink2api/"
