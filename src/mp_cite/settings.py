@@ -1,7 +1,10 @@
-from typing import ClassVar
+from typing import Annotated, ClassVar
 
 from elinkapi import Elink
+from pydantic import StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 PROD_ENDPOINT = "https://www.osti.gov/elink2api/"
 REVIEW_ENDPOINT = "https://review.osti.gov/elink2api/"
@@ -16,11 +19,11 @@ class ElinkSettings(BaseSettings):
         review_api_token: Bearer token for the E-Link review environment, from
             ``ELINK_REVIEW_API_TOKEN``. ``None`` when unset.
         review_endpoint: Base URL of the review environment, from
-            ``ELINK_REVIEW_ENDPOINT``. Defaults to :data:`REVIEW_ENDPOINT`.
+            ``ELINK_REVIEW_ENDPOINT``. Defaults to `REVIEW_ENDPOINT`.
         api_token: Bearer token for the E-Link production environment, from
             ``ELINK_API_TOKEN``. ``None`` when unset.
         endpoint: Base URL of the production environment, from ``ELINK_ENDPOINT``.
-            Defaults to :data:`PROD_ENDPOINT`.
+            Defaults to `PROD_ENDPOINT`.
     """
 
     model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(
@@ -30,9 +33,9 @@ class ElinkSettings(BaseSettings):
     )
 
     review_api_token: str | None = None
-    review_endpoint: str = REVIEW_ENDPOINT
+    review_endpoint: NonEmptyStr = REVIEW_ENDPOINT
     api_token: str | None = None
-    endpoint: str = PROD_ENDPOINT
+    endpoint: NonEmptyStr = PROD_ENDPOINT
 
 
 def get_elink_client(
