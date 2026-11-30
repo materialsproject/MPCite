@@ -58,7 +58,7 @@ class OstiClient:
         Returns:
             An :class:`OstiClient` whose E-Link side is pointed at the review environment.
         """
-        return cls._build(review=True, settings=settings)
+        return cls(get_elink_client(review=True, settings=settings))
 
     @classmethod
     def for_production(cls, settings: ElinkSettings | None = None) -> "OstiClient":
@@ -72,22 +72,7 @@ class OstiClient:
         Returns:
             An :class:`OstiClient` whose E-Link side is pointed at production.
         """
-        return cls._build(review=False, settings=settings)
-
-    @classmethod
-    def _build(cls, *, review: bool, settings: ElinkSettings | None) -> "OstiClient":
-        """Assemble a client for the given environment.
-
-        Shared by :meth:`for_review` and :meth:`for_production`.
-
-        Args:
-            review: Target the review environment when ``True``, else production.
-            settings: E-Link settings, or ``None`` to load from the environment.
-
-        Returns:
-            The assembled :class:`OstiClient`.
-        """
-        return cls(get_elink_client(review=review, settings=settings))
+        return cls(get_elink_client(review=False, settings=settings))
 
     @property
     def target(self) -> str:
