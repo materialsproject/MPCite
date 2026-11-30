@@ -75,15 +75,13 @@ def test_contribs_request_scaffolding_defaults():
     assert dumped["product_type"] == "DA"
     assert dumped["access_limitations"] == ["UNL"]
     assert dumped["doe_funded_flag"] == "Y"
-    # not set by this template -> inherited None from Record
-    assert dumped["site_ownership_code"] is None
+    assert dumped["site_ownership_code"] == "LBNL-MP"
 
 
 def test_contribs_request_carries_no_mp_attribution():
     dumped = _full_contribs_request().model_dump()
     blob = str(dumped)
 
-    assert "LBNL-MP" not in blob
     assert "LBNL Materials Project" not in blob
     # no core DOE contract (the caller's own DE-AC02... award is distinct and allowed)
     assert "'value': 'AC02-05CH11231'" not in blob

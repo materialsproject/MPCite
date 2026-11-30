@@ -215,6 +215,11 @@ class ContribsDoiRequest(Record):
             as ``type="DOI", relation="IsSupplementTo"``.
     """
 
+    site_ownership_code: str = Field(
+        "LBNL-MP",
+        description="Site Code where user has sufficient permissions to perform desired actions",
+    )
+
     product_type: str = Field(default="DA")
     # --- Required ---
     title: str  # MPContribs project title
