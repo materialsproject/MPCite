@@ -11,9 +11,9 @@ CORE_SUBMISSION_PREFIX = "core-sub:"
 CONTRIBS_PREFIX = "contribs:"
 
 # A bare (un-prefixed) material id, e.g. ``mp-1234`` or ``mvc-12``.
-MATERIAL_ID_PATTERN = re.compile(r"^(?:mp|mvc)-\d+$")
+MATERIAL_ID_PATTERN = re.compile(r"\A(?:mp|mvc)-\d+\Z")
 
-_CONTRIBS_PROJECT_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+_CONTRIBS_PROJECT_PATTERN = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
 Namespace = Literal["core-sub", "contribs", "material"]
 _ALL_NAMESPACES: frozenset[Namespace] = frozenset(("core-sub", "contribs", "material"))
