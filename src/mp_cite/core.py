@@ -89,6 +89,10 @@ class OstiClient:
         """
         return cls(get_elink_client(review=review, settings=settings))
 
+    @property
+    def target(self) -> str:
+        return self.elink.target
+
     def query_records(self, **params: Any) -> Query:
         """Query E-Link for records matching the given search parameters.
 
