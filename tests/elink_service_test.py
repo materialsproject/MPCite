@@ -5,6 +5,7 @@ from elinkapi.record import RecordResponse
 
 from mp_cite import (
     ContribsDoiRequest,
+    Identifier,
     Organization,
     Person,
 )
@@ -20,6 +21,44 @@ from mp_cite import (
 # 5+. test any other surfaces of the Elink api that we interact with
 
 
+def _submittable_contribs_request(**overrides) -> ContribsDoiRequest:
+    """Build a ContribsDoiRequest that passes OSTI's submit-time validation.
+
+    At ``state="submit"`` (but not ``state="save"``) OSTI requires a RESEARCHING
+    organization and a DOE contract number on a SPONSOR organization. Per the contribs
+
+    contract, each contributor supplies their *own* DOE award (distinct from the MP core
+    contract); the award below stands in for a contributor-provided grant number.
+
+    Args:
+        **overrides: Field overrides (e.g. ``title``, ``site_url``) merged over the
+            defaults, so each test can vary the record without repeating the funder
+            scaffolding.
+    """
+    kwargs = dict(
+        title="mp_cite integration test — contributed dataset",
+        site_url="https://contribs.materialsproject.org/projects/mp_cite_test",
+        description="Temporary record created by the mp_cite test suite.",
+        persons=[Person(type="AUTHOR", first_name="Test", last_name="Author")],
+        # Contributor-supplied DOE award (a real, recognized contract number so OSTI
+        # accepts the submission); not the MP core sponsor identifier. OSTI enforces the
+        # DOE contract number in two places independently: the record-level
+        # ``identifiers`` and a SPONSOR organization.
+        identifiers=[Identifier(type="CN_DOE", value="DE-AC02-05CH11231")],
+        organizations=[
+            Organization(type="RESEARCHING", name="Test Research Institute"),
+            Organization(
+                type="SPONSOR",
+                name="USDOE Office of Science (SC), Basic Energy Sciences (BES)",
+                identifiers=[Identifier(type="CN_DOE", value="DE-AC02-05CH11231")],
+            ),
+        ],
+        doe_funded_flag="Y",
+    )
+    kwargs.update(overrides)
+    return ContribsDoiRequest(**kwargs)
+
+
 def test_elink_query(osti_review_client):
     # placeholder, just to verify gh actions until full test suite is done
     assert isinstance(next(osti_review_client.query_records()), RecordResponse)
@@ -31,13 +70,7 @@ def test_contribs_record_roundtrip(osti_review_client):
     Uses state="save" (a draft) throughout so the test never actually releases a DOI.
     Skipped automatically when ELINK_REVIEW_API_TOKEN is unset (see conftest fixture).
     """
-    request = ContribsDoiRequest(
-        title="mp_cite integration test — contributed dataset",
-        site_url="https://contribs.materialsproject.org/projects/mp_cite_test",
-        description="Temporary record created by the mp_cite test suite.",
-        persons=[Person(type="AUTHOR", first_name="Test", last_name="Author")],
-        organizations=[Organization(type="SPONSOR", name="Test Non-DOE Sponsor")],
-    )
+    request = _submittable_contribs_request()
 
     created = osti_review_client.submit_new_record(request, state="save")
     osti_id = created.osti_id
@@ -65,12 +98,9 @@ def test_revise_released_record(osti_review_client):
     through ELINK_RUN_RELEASE_TESTS because the release step can take minutes in the
     review environment.
     """
-    request = ContribsDoiRequest(
+    request = _submittable_contribs_request(
         title="mp_cite integration test — revise released",
         site_url="https://contribs.materialsproject.org/projects/mp_cite_revise_test",
-        description="Temporary record created by the mp_cite test suite.",
-        persons=[Person(type="AUTHOR", first_name="Test", last_name="Author")],
-        organizations=[Organization(type="SPONSOR", name="Test Non-DOE Sponsor")],
     )
 
     created = osti_review_client.submit_new_record(request, state="submit")
@@ -112,12 +142,9 @@ def test_patch_can_change_state_only(osti_review_client):
     ``remove`` -- note ``test`` is *not* listed), e.g. replacing a field with its current
     value: ``[{"op": "replace", "path": "/title", "value": created.title}]``.
     """
-    request = ContribsDoiRequest(
+    request = _submittable_contribs_request(
         title="mp_cite integration test — state-only patch",
         site_url="https://contribs.materialsproject.org/projects/mp_cite_state_test",
-        description="Temporary record created by the mp_cite test suite.",
-        persons=[Person(type="AUTHOR", first_name="Test", last_name="Author")],
-        organizations=[Organization(type="SPONSOR", name="Test Non-DOE Sponsor")],
     )
 
     created = osti_review_client.submit_new_record(request, state="save")
