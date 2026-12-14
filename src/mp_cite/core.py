@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from urllib.parse import quote
 
+import requests
+from elinkapi.exceptions import ConflictException
 from elinkapi.record import WorkflowStatus
 
 from mp_cite.models import validate_site_unique_id
@@ -25,6 +28,32 @@ _TRANSIENT_STATUSES: frozenset[str] = frozenset(
         WorkflowStatus.SubmitOSTI.value,  # "SO"
     }
 )
+
+
+def _extract_authority_names(payload: Any) -> list[str]:
+    """Collect candidate organization names from an E-Link authority response.
+
+    Args:
+        payload: The parsed JSON.
+
+    Returns:
+        The candidate names, de-duplicated, in first-seen order.
+    """
+    names: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(value, str) and "name" in key.lower():
+                    names.append(value)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(payload)
+    return list(dict.fromkeys(names))
 
 
 class OstiClient:
@@ -146,18 +175,56 @@ class OstiClient:
                 namespacing scheme is meant to make this impossible, so it signals a data
                 problem rather than a normal outcome).
         """
+        # TODO: remove when elinkapi is updated
+        if record.site_unique_id is None:
+            raise ValueError("Record must have `site_unique_id` defined")
+
         site_unique_id = validate_site_unique_id(record.site_unique_id)
 
-        query = self.query_records(site_unique_id=site_unique_id)
-        if query.total_rows == 0:
+        matches = self._exact_matches(site_unique_id)
+        if len(matches) > 1:
+            raise RuntimeError(
+                f"{len(matches)} records already match site_unique_id {site_unique_id!r}; "
+                "expected at most one. Resolve the duplicates in E-Link before minting."
+            )
+        if matches:
+            return matches[0]
+
+        try:
             return self.submit_new_record(record, state=state)
-        if query.total_rows == 1:
-            return cast("list[RecordResponse]", query.data)[0]
-        raise RuntimeError(
-            f"{query.total_rows} records already match site_unique_id "
-            f"{site_unique_id!r}; expected at most one. Resolve the duplicates in E-Link "
-            "before minting."
-        )
+        except ConflictException:
+            # if site_unique_id is already taken, adopt it instead of trying to create another record
+            adopted = self._exact_matches(site_unique_id)
+            if len(adopted) == 1:
+                return adopted[0]
+            raise RuntimeError(
+                f"POST for site_unique_id {site_unique_id!r} returned 409, but the follow-up "
+                f"lookup found {len(adopted)} exact matches (expected exactly one). Resolve "
+                "the state in E-Link before retrying."
+            ) from None
+
+    def _exact_matches(self, site_unique_id: str) -> list[RecordResponse]:
+        """Return records whose ``site_unique_id`` equals ``site_unique_id`` exactly.
+
+        E-Link's ``site_unique_id`` query parameter can match substrings (ProgramBook F.10,
+        assumption A5), so the server-side result is filtered client-side for exact equality.
+        Iteration stops after the second exact match -- enough to detect a duplicate, which is
+        all the caller needs to know. The query is scoped to the account's own records and a
+        specific namespaced id substring-matches only a small set, so scanning the rest is cheap.
+
+        Args:
+            site_unique_id: The exact id to match. Assumed already validated.
+
+        Returns:
+            Up to two exactly-matching records.
+        """
+        matches: list[RecordResponse] = []
+        for record in self.query_records(site_unique_id=site_unique_id):
+            if getattr(record, "site_unique_id", None) == site_unique_id:
+                matches.append(record)
+                if len(matches) >= 2:
+                    break
+        return matches
 
     def _raise_if_transient(self, osti_id: OstiID, status: str) -> None:
         """Reject an update when the record is mid-release.
@@ -185,7 +252,7 @@ class OstiClient:
         new_values: dict[str, Any],
         *,
         state: Literal["save", "submit"] = "save",
-        precheck: bool = True,
+        edit_reason: str | None = None,
     ) -> RecordResponse:
         """Partially update an existing record, identified by its OSTI ID.
 
@@ -199,26 +266,64 @@ class OstiClient:
                 (JSON-serializable) values. Only these fields are changed.
             state: Workflow state for the resulting revision — ``"save"`` (the default)
                 to draft it, or ``"submit"`` to send it on for release.
-            precheck: When ``True`` (the default), fetch the record first and refuse to
-                patch it while it is mid-release (``workflow_status`` ``SR``/``SO``),
-                where a revision would race OSTI's processing. Pass ``False`` to skip the
-                extra fetch when the record's state is already known to be settled.
+            edit_reason: Optional revision reason (the pipeline's publish id). When set, it is
+                recorded on the revision and drives the idempotent-skip described above.
 
         Returns:
-            The record response for the new revision.
+            The record response for the new revision, or the already-current record.
 
         Raises:
-            RuntimeError: If ``precheck`` is set and the record is mid-release.
+            RuntimeError: If the record is mid-release.
         """
-        if precheck:
-            self._raise_if_transient(osti_id, self.get_record(osti_id).workflow_status)
+        # One fetch feeds both guards; only skip it when neither needs the record.
+        record = self.get_record(osti_id) if edit_reason is not None else None
+
+        if record is not None:
+            # TODO: remove when elinkapi is updated
+            if record.workflow_status is None:
+                raise ValueError("Record must have `workflow_status` defined")
+            self._raise_if_transient(osti_id, record.workflow_status)
+
+        if (
+            edit_reason is not None
+            and record is not None
+            and self._revision_already_applied(record, new_values, edit_reason)
+        ):
+            return RecordResponse(**record.model_dump())
 
         patch_operations = [
             {"op": "add", "path": f"/{field}", "value": value}
             for field, value in new_values.items()
         ]
+        if edit_reason is not None:
+            patch_operations.append(
+                {"op": "add", "path": "/edit_reason", "value": edit_reason}
+            )
 
         return self.elink.patch_json(osti_id, patch_operations, state=state)
+
+    @staticmethod
+    def _revision_already_applied(
+        record: Record, new_values: dict[str, Any], edit_reason: str
+    ) -> bool:
+        """Whether ``record`` already reflects this revision (for the idempotent skip).
+
+        True iff the record's current ``edit_reason`` equals ``edit_reason`` *and* every field
+        in ``new_values`` already holds the desired value. The ``edit_reason`` clause makes sure
+        it was *this* revision that set the values, not a coincidental match.
+
+        Args:
+            record: The record as currently held by E-Link.
+            new_values: The field/value mapping the caller intends to write.
+            edit_reason: The revision reason (publish id) expected on an already-applied revision.
+
+        Returns:
+            Whether the PATCH can be safely skipped.
+        """
+        if getattr(record, "edit_reason", None) != edit_reason:
+            return False
+        dumped = record.model_dump(mode="json")
+        return all(dumped.get(field) == value for field, value in new_values.items())
 
     def update_state(
         self, osti_id: OstiID, new_state: Literal["save", "submit"]
@@ -241,6 +346,9 @@ class OstiClient:
             RuntimeError: If the record is mid-release when fetched.
         """
         record = self.get_record(osti_id)
+        # TODO: remove when elinkapi is updated
+        if record.workflow_status is None:
+            raise ValueError("Record must have `workflow_status` defined")
         self._raise_if_transient(osti_id, record.workflow_status)
         return self.elink.update_record(osti_id, record, new_state)
 
@@ -299,3 +407,147 @@ class OstiClient:
                 (required by E-Link and recorded in the record's history).
         """
         self.elink.delete_record(osti_id, reason)
+
+    def _authority_get(self, path: str, *, timeout: float = 30.0) -> requests.Response:
+        """GET a read-only E-Link authority/validation endpoint relative to ``self.target``.
+
+        Args:
+            path: Path under the E-Link API base (e.g. ``"validation/contract/<value>"``),
+                without a leading slash.
+            timeout: Per-request timeout in seconds.
+
+        Returns:
+            The raw :class:`requests.Response` (callers interpret the status/body, since the
+            authority endpoints each have their own shape).
+        """
+        url = f"{self.target.rstrip('/')}/{path}"
+        return requests.get(url, timeout=timeout)
+
+    def validate_contract_number(self, value: str) -> str:
+        """Validate a DOE contract/award number against E-Link and return its canonical form.
+
+        Calls ``GET /validation/contract/{value}``. E-Link normalizes the ``DE-`` prefix away,
+        so ``DE-AC02-05CH11231`` validates to the canonical ``AC02-05CH11231``. A ``400`` means
+        the number is not recognized.
+
+        This applies to ``CN_DOE`` values only. It must not be run on non-DOE award numbers
+        (``CN_NONDOE``, e.g. the ``EDCBEE`` platform award), which the contract validator
+        rejects with ``400`` by design.
+
+        Args:
+            value: The contract/award number, with or without the ``DE-`` prefix.
+
+        Returns:
+            The canonical contract number (the ``DE-`` prefix removed).
+
+        Raises:
+            ValueError: If E-Link does not recognize the number (HTTP ``400``).
+            requests.HTTPError: For other non-success responses.
+        """
+        response = self._authority_get(f"validation/contract/{quote(value, safe='')}")
+        if response.status_code == requests.codes.bad_request:
+            raise ValueError(
+                f"OSTI does not recognize contract number {value!r} (400 from the contract "
+                "validator). Note CN_NONDOE awards such as EDCBEE are rejected here by design."
+            )
+        response.raise_for_status()
+        # The one documented normalization is dropping a leading ``DE-``; apply it so the
+        # returned value is the canonical contract number to write on the record.
+        canonical = value[3:] if value[:3].upper() == "DE-" else value
+        return canonical
+
+    def resolve_sponsor_organization(self, name: str) -> str:
+        """Confirm a SPONSOR organization name against E-Link's sponsor authority.
+
+        Calls ``GET /authority/sponsororganizations`` and matches ``name`` (case-insensitively)
+        against the authoritative names, returning the canonical spelling.
+
+        Args:
+            name: The sponsor organization name to resolve.
+
+        Returns:
+            The canonical organization name as E-Link spells it.
+
+        Raises:
+            ValueError: If no authoritative sponsor organization matches ``name``.
+            requests.HTTPError: For a non-success response.
+        """
+        return self._resolve_organization(
+            "authority/sponsororganizations", name, "sponsor"
+        )
+
+    def resolve_research_organization(self, name: str) -> str:
+        """Confirm a RESEARCHING organization name against E-Link's research authority.
+
+        Calls ``GET /authority/researchorganizations`` and matches ``name`` (case-insensitively)
+        against the authoritative names, returning the canonical spelling.
+
+        Args:
+            name: The research organization name to resolve.
+
+        Returns:
+            The canonical organization name as E-Link spells it.
+
+        Raises:
+            ValueError: If no authoritative research organization matches ``name``.
+            requests.HTTPError: For a non-success response.
+        """
+        return self._resolve_organization(
+            "authority/researchorganizations", name, "research"
+        )
+
+    def _resolve_organization(self, path: str, name: str, kind: str) -> str:
+        """Resolve an organization ``name`` against an E-Link authority list endpoint.
+
+        The endpoint returns a flat list of authoritative organizations; the canonical name is
+        often fuller than what a caller supplies (e.g. ``"Lawrence Berkeley National
+        Laboratory"`` resolves to ``"Lawrence Berkeley National Laboratory (LBNL), Berkeley, CA
+        (United States)"``). Matching is tried in order of decreasing strictness and must be
+        unambiguous:
+
+        1. exact (case-insensitive) match on the full name;
+        2. a unique case-insensitive prefix match;
+        3. a unique case-insensitive substring match.
+
+        Args:
+            path: Authority endpoint path under the API base.
+            name: The organization name to resolve.
+            kind: Human-readable organization kind for the error message.
+
+        Returns:
+            The canonical authoritative name.
+
+        Raises:
+            ValueError: If nothing matches, or the match is ambiguous.
+        """
+        response = self._authority_get(path)
+        response.raise_for_status()
+        candidates = _extract_authority_names(response.json())
+        wanted = name.strip().casefold()
+
+        exact = [c for c in candidates if c.strip().casefold() == wanted]
+        if len(exact) > 1:
+            raise ValueError(
+                f"{name!r} matches {len(exact)} E-Link {kind} organizations exactly; the "
+                "authority list has a duplicate entry. Resolve it before relying on this name."
+            )
+        if exact:
+            return exact[0]
+
+        for predicate in (
+            lambda c: c.strip().casefold().startswith(wanted),
+            lambda c: wanted in c.strip().casefold(),
+        ):
+            hits = [c for c in candidates if predicate(c)]
+            if len(hits) == 1:
+                return hits[0]
+            if len(hits) > 1:
+                raise ValueError(
+                    f"{name!r} is ambiguous among E-Link {kind} organizations; it matches "
+                    f"{len(hits)} names (e.g. {hits[0]!r}). Supply a more specific name."
+                )
+
+        raise ValueError(
+            f"No E-Link {kind} organization matches {name!r} "
+            f"(checked {len(candidates)} authoritative names)."
+        )

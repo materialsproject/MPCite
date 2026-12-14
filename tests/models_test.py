@@ -11,6 +11,7 @@ from mp_cite import (
     Organization,
     Person,
     RelatedIdentifier,
+    core_submission_site_id,
 )
 
 
@@ -76,6 +77,21 @@ def test_contribs_request_scaffolding_defaults():
     assert dumped["access_limitations"] == ["UNL"]
     assert dumped["doe_funded_flag"] == "Y"
     assert dumped["site_ownership_code"] == "LBNL-MP"
+    # Lowercase, per ProgramBook F.10; matches the existing 10.17188/mpcontribs/{osti_id} DOIs.
+    assert dumped["doi_infix"] == "mpcontribs"
+
+
+def test_contribs_request_doe_funded_flag_defaults_to_yes():
+    # The primary contributed-dataset path (ESA MPContribs projects) is DOE-funded, so the
+    # flag defaults to "Y" when the caller does not set it.
+    request = ContribsDoiRequest(
+        title="A Contributed Dataset",
+        site_url="https://contribs.materialsproject.org/projects/p",
+        description="A contributed dataset.",
+        persons=[Person(type="AUTHOR", last_name="Doe")],
+        organizations=[Organization(type="SPONSOR", name="Some Funder")],
+    )
+    assert request.doe_funded_flag == "Y"
 
 
 def test_contribs_request_carries_no_mp_attribution():
@@ -145,7 +161,7 @@ def _contribs(**overrides):
     return ContribsDoiRequest(**kwargs)
 
 
-@pytest.mark.parametrize("site_unique_id", [f"core-sub:{_UUID}", "mp-1234"])
+@pytest.mark.parametrize("site_unique_id", [core_submission_site_id(_UUID), "mp-1234"])
 def test_minimum_da_record_accepts_core_namespaces(site_unique_id):
     record = MinimumDARecord(title="Core Data", site_unique_id=site_unique_id)
     assert record.site_unique_id == site_unique_id
@@ -162,7 +178,7 @@ def test_contribs_request_accepts_contribs_namespace():
     )
 
 
-@pytest.mark.parametrize("bad", ["mp-1234", f"core-sub:{_UUID}", "bare"])
+@pytest.mark.parametrize("bad", ["mp-1234", core_submission_site_id(_UUID), "bare"])
 def test_contribs_request_rejects_non_contribs_namespace(bad):
     with pytest.raises(ValidationError):
         _contribs(site_unique_id=bad)

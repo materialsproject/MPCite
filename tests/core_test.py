@@ -3,43 +3,84 @@
 from types import SimpleNamespace
 
 import pytest
+from elinkapi import Record
+from elinkapi.exceptions import ConflictException
 
 from mp_cite import OstiClient
 from mp_cite.settings import PROD_ENDPOINT, REVIEW_ENDPOINT, ElinkSettings
 
 
+def _rec(site_unique_id, **extra):
+    """A record stand-in carrying a site_unique_id (what find_or_create filters on)."""
+    return SimpleNamespace(site_unique_id=site_unique_id, **extra)
+
+
 class _FakeQuery:
-    """Stand-in for elinkapi.query.Query: carries a row count and the current page."""
+    """Stand-in for elinkapi.query.Query: an iterable over the records in the result page.
+
+    find_or_create iterates the query and filters client-side for an exact site_unique_id
+    match (the real query parameter can substring-match), so the fake only needs to be
+    iterable over records that carry a ``site_unique_id``.
+    """
 
     def __init__(self, data):
         self.data = list(data)
-        self.total_rows = len(self.data)
+
+    def __iter__(self):
+        return iter(self.data)
 
 
 class _FakeElink:
     """Minimal fake of the elinkapi.Elink surface OstiClient calls."""
 
-    def __init__(self, *, statuses=None, query_result=None, created=None):
+    def __init__(
+        self,
+        *,
+        statuses=None,
+        query_result=None,
+        query_results=None,
+        created=None,
+        post_raises=None,
+        single_record=None,
+    ):
         # wait_for_release: a queue of workflow_status values to hand back, in order.
         self._statuses = list(statuses or [])
-        # find_or_create: the Query to return, and what post_new_record should return.
+        # update_record_fields idempotency: a prebuilt record get_single_record returns (with a
+        # real edit_reason/workflow_status and model_dump), instead of the status-queue stub.
+        self._single_record = single_record
+        # find_or_create: the Query returned per call. ``query_results`` is a sequence consumed
+        # one per query_records call (clamped at the last), for flows that look up twice (e.g.
+        # the 409 adopt path); ``query_result`` is a single Query returned every call.
+        self._query_results = list(query_results) if query_results is not None else None
         self._query_result = query_result
         self._created = created
+        # When set, the first post_new_record raises this (e.g. a 409 ConflictException).
+        self._post_raises = post_raises
         self.post_calls = []
         self.query_calls = []
         self.patch_calls = []
         self.update_calls = []
 
     def get_single_record(self, osti_id):
+        if self._single_record is not None:
+            return self._single_record
         status = self._statuses.pop(0)
         return SimpleNamespace(osti_id=osti_id, workflow_status=status)
 
     def query_records(self, **kwargs):
         self.query_calls.append(kwargs)
+        if self._query_results is not None:
+            result = self._query_results[0]
+            if len(self._query_results) > 1:
+                self._query_results.pop(0)
+            return result
         return self._query_result
 
     def post_new_record(self, record, state):
         self.post_calls.append((record, state))
+        if self._post_raises is not None:
+            exc, self._post_raises = self._post_raises, None
+            raise exc
         return self._created
 
     def patch_json(self, osti_id, jsonpatch, state):
@@ -83,10 +124,10 @@ def test_wait_for_release_times_out(monkeypatch):
 
 
 def test_find_or_create_creates_when_absent():
-    created = SimpleNamespace(osti_id=1, site_unique_id="contribs:proj_a")
+    created = _rec("contribs:proj_a", osti_id=1)
     elink = _FakeElink(query_result=_FakeQuery([]), created=created)
     osti = OstiClient(elink)
-    record = SimpleNamespace(site_unique_id="contribs:proj_a")
+    record = _rec("contribs:proj_a")
 
     result = osti.find_or_create(record, state="save")
 
@@ -96,10 +137,10 @@ def test_find_or_create_creates_when_absent():
 
 
 def test_find_or_create_returns_existing_without_posting():
-    existing = SimpleNamespace(osti_id=42, site_unique_id="contribs:proj_a")
+    existing = _rec("contribs:proj_a", osti_id=42)
     elink = _FakeElink(query_result=_FakeQuery([existing]))
     osti = OstiClient(elink)
-    record = SimpleNamespace(site_unique_id="contribs:proj_a")
+    record = _rec("contribs:proj_a")
 
     result = osti.find_or_create(record)
 
@@ -107,21 +148,65 @@ def test_find_or_create_returns_existing_without_posting():
     assert elink.post_calls == []  # no write when a record already exists
 
 
+def test_find_or_create_ignores_substring_matches():
+    # The site_unique_id query can substring-match; only an *exact* match counts, so near
+    # matches must not be adopted -- the record is created (ProgramBook F.10, assumption A5).
+    near_misses = _FakeQuery(
+        [_rec("contribs:proj_a_v2", osti_id=7), _rec("contribs:proj_about", osti_id=8)]
+    )
+    created = _rec("contribs:proj_a", osti_id=1)
+    elink = _FakeElink(query_result=near_misses, created=created)
+    osti = OstiClient(elink)
+
+    result = osti.find_or_create(_rec("contribs:proj_a"))
+
+    assert result is created
+    assert len(elink.post_calls) == 1  # created, because no exact match existed
+
+
 def test_find_or_create_raises_on_duplicate_matches():
-    dupes = [SimpleNamespace(osti_id=1), SimpleNamespace(osti_id=2)]
+    dupes = [_rec("contribs:proj_a", osti_id=1), _rec("contribs:proj_a", osti_id=2)]
     elink = _FakeElink(query_result=_FakeQuery(dupes))
     osti = OstiClient(elink)
-    record = SimpleNamespace(site_unique_id="contribs:proj_a")
 
     with pytest.raises(RuntimeError):
-        osti.find_or_create(record)
+        osti.find_or_create(_rec("contribs:proj_a"))
     assert elink.post_calls == []
+
+
+def test_find_or_create_adopts_existing_on_conflict():
+    # First lookup finds nothing, so it POSTs; the POST 409s (id already taken by a racing
+    # create), so the follow-up lookup adopts the now-existing record (idempotent creation).
+    existing = _rec("contribs:proj_a", osti_id=99)
+    elink = _FakeElink(
+        query_results=[_FakeQuery([]), _FakeQuery([existing])],
+        post_raises=ConflictException("duplicate site_unique_id"),
+    )
+    osti = OstiClient(elink)
+
+    result = osti.find_or_create(_rec("contribs:proj_a"))
+
+    assert result is existing
+    assert len(elink.post_calls) == 1  # the POST that 409'd
+    assert len(elink.query_calls) == 2  # initial lookup + adopt lookup
+
+
+def test_find_or_create_conflict_without_match_raises():
+    # A 409 whose follow-up lookup still finds nothing is an unresolved inconsistency.
+    elink = _FakeElink(
+        query_results=[_FakeQuery([]), _FakeQuery([])],
+        post_raises=ConflictException("duplicate site_unique_id"),
+    )
+    osti = OstiClient(elink)
+
+    with pytest.raises(RuntimeError):
+        osti.find_or_create(_rec("contribs:proj_a"))
 
 
 def test_find_or_create_requires_site_unique_id():
     elink = _FakeElink(query_result=_FakeQuery([]))
     osti = OstiClient(elink)
-    record = SimpleNamespace(site_unique_id=None)
+    record = _rec(None)
 
     with pytest.raises(ValueError):
         osti.find_or_create(record)
@@ -162,6 +247,92 @@ def test_update_record_fields_precheck_false_skips_fetch():
     assert elink.patch_calls == [
         (42, [{"op": "add", "path": "/title", "value": "New"}], "save")
     ]
+
+
+# --- revision idempotency (edit_reason) -------------------------------------------
+
+
+def _real_record(*, edit_reason=None, workflow_status="R", **fields):
+    """A real elinkapi.Record for the idempotency path (needs edit_reason + model_dump)."""
+    return Record(
+        product_type="DA",
+        title="T",
+        edit_reason=edit_reason,
+        workflow_status=workflow_status,
+        **fields,
+    )
+
+
+def test_update_record_fields_skips_when_already_applied():
+    # Same edit_reason AND the field already holds the desired value -> no PATCH (idempotent).
+    record = _real_record(edit_reason="pub-1", description="X")
+    elink = _FakeElink(single_record=record)
+    osti = OstiClient(elink)
+
+    result = osti.update_record_fields(
+        7, {"description": "X"}, state="submit", edit_reason="pub-1"
+    )
+
+    assert result is record
+    assert elink.patch_calls == []  # already applied; nothing re-sent
+
+
+def test_update_record_fields_patches_when_fields_differ():
+    # Same edit_reason but the content changed -> still PATCHes (not a no-op).
+    record = _real_record(edit_reason="pub-1", description="OLD")
+    elink = _FakeElink(single_record=record)
+    osti = OstiClient(elink)
+
+    osti.update_record_fields(7, {"description": "NEW"}, edit_reason="pub-1")
+
+    assert len(elink.patch_calls) == 1
+
+
+def test_update_record_fields_patches_when_edit_reason_differs():
+    # Fields match, but no revision carries this edit_reason yet -> PATCHes.
+    record = _real_record(edit_reason="pub-0", description="X")
+    elink = _FakeElink(single_record=record)
+    osti = OstiClient(elink)
+
+    osti.update_record_fields(7, {"description": "X"}, edit_reason="pub-1")
+
+    assert len(elink.patch_calls) == 1
+
+
+def test_update_record_fields_includes_edit_reason_in_patch():
+    record = _real_record(edit_reason="pub-0", description="X")
+    elink = _FakeElink(single_record=record)
+    osti = OstiClient(elink)
+
+    osti.update_record_fields(7, {"description": "NEW"}, edit_reason="pub-1")
+
+    (_osti_id, ops, _state) = elink.patch_calls[0]
+    assert {"op": "add", "path": "/edit_reason", "value": "pub-1"} in ops
+
+
+def test_update_record_fields_no_edit_reason_has_no_edit_reason_op():
+    # Without edit_reason: unchanged behavior -- no idempotency, no edit_reason op.
+    elink = _FakeElink(statuses=["R"])
+    osti = OstiClient(elink)
+
+    osti.update_record_fields(7, {"description": "NEW"})
+
+    (_osti_id, ops, _state) = elink.patch_calls[0]
+    assert ops == [{"op": "add", "path": "/description", "value": "NEW"}]
+
+
+@pytest.mark.parametrize("transient", ["SR", "SO"])
+def test_update_record_fields_mid_release_rejected_even_with_edit_reason(transient):
+    # The mid-release guard runs before the idempotency check.
+    record = _real_record(
+        edit_reason="pub-1", workflow_status=transient, description="X"
+    )
+    elink = _FakeElink(single_record=record)
+    osti = OstiClient(elink)
+
+    with pytest.raises(RuntimeError):
+        osti.update_record_fields(7, {"description": "X"}, edit_reason="pub-1")
+    assert elink.patch_calls == []
 
 
 def test_update_state_submits_from_settled_state():

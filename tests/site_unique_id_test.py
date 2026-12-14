@@ -1,5 +1,6 @@
 """Tests for the site_unique_id contract (mp_cite.site_id)."""
 
+import base64
 from uuid import UUID
 
 import pytest
@@ -10,16 +11,31 @@ from mp_cite import (
     material_site_id,
     validate_site_unique_id,
 )
+from mp_cite.models import MAX_SITE_UNIQUE_ID_LEN
 
 _UUID = "12345678-1234-5678-1234-567812345678"
+# A hyphenated UUID is 36 chars, so core-sub: + UUID (45) overflows OSTI's 36-char cap; the
+# builder base32-encodes the 16 bytes into 26 chars (total 35) with no loss.
+_CORE_SUB_ID = core_submission_site_id(_UUID)
+
+
+def _decode_core_sub(site_id: str) -> UUID:
+    """Reverse core_submission_site_id back to the original UUID (proves losslessness)."""
+    payload = site_id.removeprefix("core-sub:")
+    padded = payload.upper() + "=" * ((-len(payload)) % 8)
+    return UUID(bytes=base64.b32decode(padded))
 
 
 # --- builders ---------------------------------------------------------------------
 
 
-def test_core_submission_site_id_from_str_and_uuid():
-    assert core_submission_site_id(_UUID) == f"core-sub:{_UUID}"
-    assert core_submission_site_id(UUID(_UUID)) == f"core-sub:{_UUID}"
+def test_core_submission_site_id_encodes_uuid_to_fit_cap():
+    built = core_submission_site_id(_UUID)
+    assert built == core_submission_site_id(UUID(_UUID))  # str and UUID inputs agree
+    assert built.startswith("core-sub:")
+    assert len(built) <= MAX_SITE_UNIQUE_ID_LEN
+    assert validate_site_unique_id(built) == built  # round-trips through the validator
+    assert _decode_core_sub(built) == UUID(_UUID)  # lossless: decodes back to the UUID
 
 
 def test_core_submission_site_id_rejects_non_uuid():
@@ -32,6 +48,24 @@ def test_contribs_site_id_valid_and_invalid():
     for bad in ["", "has space", "has:colon"]:
         with pytest.raises(ValueError):
             contribs_site_id(bad)
+
+
+def test_contribs_site_id_rejects_overlong_project_id():
+    # A slug has no lossless shortening, so an over-long one is rejected, not truncated.
+    with pytest.raises(ValueError):
+        contribs_site_id("a" * 50)
+    # The longest slug that still fits the cap is accepted.
+    budget = MAX_SITE_UNIQUE_ID_LEN - len("contribs:")
+    built = contribs_site_id("a" * budget)
+    assert len(built) == MAX_SITE_UNIQUE_ID_LEN
+    assert validate_site_unique_id(built) == built
+
+
+def test_validate_rejects_over_length_id():
+    with pytest.raises(ValueError):
+        validate_site_unique_id(f"core-sub:{_UUID}")  # 45 chars
+    with pytest.raises(ValueError):
+        validate_site_unique_id("contribs:" + "a" * 40)
 
 
 @pytest.mark.parametrize("good", ["mp-1234", "mvc-12"])
@@ -53,7 +87,12 @@ def test_material_site_id_invalid(bad):
 
 @pytest.mark.parametrize(
     "value",
-    [f"core-sub:{_UUID}", "contribs:my_project", "mp-1234", "mvc-7"],
+    [
+        _CORE_SUB_ID,  # base32-encoded UUID payload
+        "contribs:my_project",
+        "mp-1234",
+        "mvc-7",
+    ],
 )
 def test_validate_accepts_each_form(value):
     assert validate_site_unique_id(value) == value

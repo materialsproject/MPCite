@@ -6,9 +6,15 @@ from elinkapi.record import RecordResponse
 from mp_cite import (
     ContribsDoiRequest,
     Identifier,
+    MinimumDARecord,
     Organization,
     Person,
 )
+
+# The canonical MP core DOE contract, in the DE-prefixed form OSTI's validator accepts. Its
+# canonical (normalized) form drops the DE- prefix.
+_DOE_CONTRACT = "DE-AC02-05CH11231"
+_DOE_CONTRACT_CANONICAL = "AC02-05CH11231"
 
 # TODO: Write tests that verify our usage of Elink is correct,
 #       and make sure any upstream breaking changes get caught
@@ -62,6 +68,80 @@ def _submittable_contribs_request(**overrides) -> ContribsDoiRequest:
 def test_elink_query(osti_review_client):
     # placeholder, just to verify gh actions until full test suite is done
     assert isinstance(next(osti_review_client.query_records()), RecordResponse)
+
+
+def _sponsor_cn_doe_values(record) -> list[str]:
+    """CN_DOE identifier values carried on the record's SPONSOR organization(s)."""
+    return [
+        ident.value
+        for org in (record.organizations or [])
+        if org.type == "SPONSOR"
+        for ident in (org.identifiers or [])
+        if ident.type == "CN_DOE"
+    ]
+
+
+def test_sponsor_cn_doe_survives_fetch_and_update(osti_review_client):
+    """Empirically check whether OSTI drops the CN_DOE sponsor identifier (gap audit).
+
+    Legacy MPCite re-added the CN_DOE sponsor identifier because *production* records came back
+    without it (the "sponsor-identifier workaround"). This submits the real core template --
+    MinimumDARecord, whose SPONSOR org carries CN_DOE 'AC02-05CH11231' -- then verifies the
+    identifier survives a fetch, and survives an unrelated field update + re-fetch. A pass means
+    the workaround is unneeded here; since the legacy note was about production, a review-env
+    pass is strong evidence, not a production guarantee. A failure reveals the workaround is
+    still needed on this path.
+    """
+    record = MinimumDARecord(title="mp_cite sponsor-identifier probe — delete me")
+    created = osti_review_client.submit_new_record(record, state="save")
+    osti_id = created.osti_id
+    try:
+        fetched = osti_review_client.get_record(osti_id)
+        assert "AC02-05CH11231" in _sponsor_cn_doe_values(fetched)
+
+        osti_review_client.update_record_fields(
+            osti_id, {"description": "mp_cite probe update"}, state="save"
+        )
+        refetched = osti_review_client.get_record(osti_id)
+        assert "AC02-05CH11231" in _sponsor_cn_doe_values(refetched)
+    finally:
+        osti_review_client.delete_record(
+            osti_id, reason="mp_cite sponsor probe cleanup"
+        )
+
+
+# --- OSTI authority validation (read-only; pins the "verify at first build" shapes) -----
+
+
+def test_validate_contract_number_live(osti_review_client):
+    """The contract validator accepts a DOE contract and returns its canonical form."""
+    assert (
+        osti_review_client.validate_contract_number(_DOE_CONTRACT)
+        == _DOE_CONTRACT_CANONICAL
+    )
+    # already-canonical form is accepted too
+    assert (
+        osti_review_client.validate_contract_number(_DOE_CONTRACT_CANONICAL)
+        == _DOE_CONTRACT_CANONICAL
+    )
+
+
+def test_validate_contract_number_rejects_nondoe_award(osti_review_client):
+    """EDCBEE (CN_NONDOE) is rejected by the contract validator (400 -> ValueError)."""
+    with pytest.raises(ValueError):
+        osti_review_client.validate_contract_number("EDCBEE")
+
+
+def test_resolve_research_organization_live(osti_review_client):
+    """LBNL resolves against the research-org authority (ARCH-69 RESEARCHING org).
+
+    Confirms the authority response shape `_extract_authority_names` assumes. If the endpoint
+    uses a different shape or requires a filter parameter, this raises and reveals it.
+    """
+    name = "Lawrence Berkeley National Laboratory"
+    resolved = osti_review_client.resolve_research_organization(name)
+    # The authority's canonical name is fuller (e.g. "... (LBNL), Berkeley, CA (United States)").
+    assert resolved.casefold().startswith(name.casefold())
 
 
 def test_contribs_record_roundtrip(osti_review_client):

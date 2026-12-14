@@ -1,3 +1,4 @@
+import base64
 import re
 from collections.abc import Iterable
 from datetime import date
@@ -10,25 +11,58 @@ from pydantic import Field, field_validator
 CORE_SUBMISSION_PREFIX = "core-sub:"
 CONTRIBS_PREFIX = "contribs:"
 
+# TODO: Remove once elinkapi gets updated
+
+# OSTI's E-Link server caps ``site_unique_id`` at 36 characters (enforced server-side at
+# submit: "Source unique ID must be 36 characters or less."; not mirrored by elinkapi's client
+# model). Every well-formed id -- material, ``core-sub:``, or ``contribs:`` -- must fit within it.
+MAX_SITE_UNIQUE_ID_LEN = 36
+
 # A bare (un-prefixed) material id, e.g. ``mp-1234`` or ``mvc-12``.
 MATERIAL_ID_PATTERN = re.compile(r"\A(?:mp|mvc)-\d+\Z")
 
 _CONTRIBS_PROJECT_PATTERN = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
+# The payload after ``core-sub:`` is a UUID encoded as lowercase base32 (RFC 4648, no padding).
+# A hyphenated UUID is 36 chars, so ``core-sub:`` + UUID would be 45 -- over the cap; base32
+# packs the 16 bytes into 26 chars (total 35) with no loss (see ``core_submission_site_id``).
+_BASE32_PATTERN = re.compile(r"\A[a-z2-7]+\Z")
+
 Namespace = Literal["core-sub", "contribs", "material"]
 _ALL_NAMESPACES: frozenset[Namespace] = frozenset(("core-sub", "contribs", "material"))
 
 
-# Used by outside callers for consistent formatting of id
+def _is_core_submission_payload(payload: str) -> bool:
+    """Return whether ``payload`` is a lowercase base32 encoding of a 16-byte UUID.
+
+    The structural check for a ``core-sub:`` id's payload: lowercase base32 alphabet
+    (``a-z2-7``) that decodes to exactly 16 bytes (a UUID). This rejects truncated UUIDs,
+    hyphenated UUIDs, and arbitrary strings while accepting what ``core_submission_site_id``
+    emits.
+    """
+    if not _BASE32_PATTERN.match(payload):
+        return False
+    padding = "=" * ((-len(payload)) % 8)
+    try:
+        decoded = base64.b32decode(payload.upper() + padding)
+    except ValueError:  # binascii.Error (a ValueError) on malformed base32 lengths
+        return False
+    return len(decoded) == 16
+
+
+# Optionally used by outside callers for consistent formatting of id
 def core_submission_site_id(submission_uuid: str | UUID) -> str:
-    """Build the ``core-sub:{uuid}`` id for a core submission.
+    """Build the ``core-sub:<base32-uuid>`` id for a core submission.
+
+    The UUID is encoded as lowercase base32 (no padding) so the whole id fits OSTI's 36-char
+    ``site_unique_id`` cap (``core-sub:`` + 26 chars = 35) without losing any of its 128 bits.
 
     Args:
         submission_uuid: The submission's UUID, as a :class:`~uuid.UUID` or any string a
             :class:`~uuid.UUID` can parse.
 
     Returns:
-        The namespaced id, e.g. ``"core-sub:1e9f...-...."``.
+        The namespaced id, e.g. ``"core-sub:ci2fm6asgrlhqerukz4bencwpa"``.
 
     Raises:
         ValueError: If ``submission_uuid`` is not a valid UUID.
@@ -38,7 +72,11 @@ def core_submission_site_id(submission_uuid: str | UUID) -> str:
         if isinstance(submission_uuid, UUID)
         else UUID(str(submission_uuid))
     )
-    return f"{CORE_SUBMISSION_PREFIX}{uuid}"
+    # A hyphenated UUID is 36 chars, so ``core-sub:`` + UUID (45) would overflow E-Link's
+    # 36-char cap. Encode the 16 raw bytes as lowercase base32 (26 chars, total 35) instead:
+    # losslessly reversible, so no uniqueness is sacrificed.
+    payload = base64.b32encode(uuid.bytes).decode("ascii").rstrip("=").lower()
+    return f"{CORE_SUBMISSION_PREFIX}{payload}"
 
 
 # Used by outside callers for consistent formatting of id
@@ -52,13 +90,22 @@ def contribs_site_id(project_id: str) -> str:
         The namespaced id, e.g. ``"contribs:carrier_transport"``.
 
     Raises:
-        ValueError: If ``project_id`` is empty or contains characters outside
-            ``[A-Za-z0-9_-]``.
+        ValueError: If ``project_id`` is empty, contains characters outside ``[A-Za-z0-9_-]``,
+            or is too long to fit OSTI's 36-char ``site_unique_id`` cap once prefixed. A slug
+            has no lossless shortening, so an over-long one is rejected (not truncated) to
+            avoid two projects collapsing onto the same id.
     """
     if not _CONTRIBS_PROJECT_PATTERN.match(project_id):
         raise ValueError(
             f"invalid MPContribs project_id {project_id!r}; expected a slug of "
             "[A-Za-z0-9_-]."
+        )
+    budget = MAX_SITE_UNIQUE_ID_LEN - len(CONTRIBS_PREFIX)
+    if len(project_id) > budget:
+        raise ValueError(
+            f"MPContribs project_id {project_id!r} is {len(project_id)} characters; with the "
+            f"'{CONTRIBS_PREFIX}' prefix it would exceed OSTI's {MAX_SITE_UNIQUE_ID_LEN}-char "
+            f"site_unique_id cap. Shorten it to {budget} characters or fewer."
         )
     return f"{CONTRIBS_PREFIX}{project_id}"
 
@@ -116,16 +163,23 @@ def validate_site_unique_id(
             "site_unique_id must be a non-empty string; expected 'core-sub:<uuid>', 'contribs:<project_id>', or a material id like 'mp-1234'."
         )
 
+    if len(value) > MAX_SITE_UNIQUE_ID_LEN:
+        raise ValueError(
+            f"{value!r} is {len(value)} characters; OSTI caps site_unique_id at "
+            f"{MAX_SITE_UNIQUE_ID_LEN}. Build core ids with core_submission_site_id "
+            "(base32-encoded) and keep contribs/material ids within the cap."
+        )
+
     if value.startswith(CORE_SUBMISSION_PREFIX):
         kind: Namespace = "core-sub"
         rest = value[len(CORE_SUBMISSION_PREFIX) :]
-        try:
-            _ = UUID(rest)
-        except ValueError:
+        # The payload is a UUID encoded as base32 by core_submission_site_id; validate that
+        # structure (lowercase base32 decoding to 16 bytes), not a hyphenated UUID.
+        if not _is_core_submission_payload(rest):
             raise ValueError(
-                f"{value!r} has a '{CORE_SUBMISSION_PREFIX}' prefix but {rest!r} is not "
-                "a valid UUID."
-            ) from None
+                f"{value!r} has a '{CORE_SUBMISSION_PREFIX}' prefix but {rest!r} is not a "
+                "base32-encoded UUID payload. Build it with core_submission_site_id."
+            )
     elif value.startswith(CONTRIBS_PREFIX):
         kind = "contribs"
         rest = value[len(CONTRIBS_PREFIX) :]
@@ -209,7 +263,8 @@ class ContribsDoiRequest(Record):
             an ``Identifier`` of type ``CN_DOE`` (DOE) or ``CN_NONDOE`` (non-DOE).
         description: The MPContribs project description.
         doi_infix: The custom infix OSTI inserts into the minted DOI, defaulting to
-            ``"MPContribs"`` so contributed-dataset DOIs are branded as such.
+            ``"mpcontribs"`` so contributed-dataset DOIs are branded as such (lowercase,
+            matching the existing ``10.17188/mpcontribs/{osti_id}`` DOIs).
         keywords: Optional. Keywords associated with this DOI.
         related_identifiers: Optional. DOIs of publications the data supports, recorded
             as ``type="DOI", relation="IsSupplementTo"``.
@@ -227,9 +282,13 @@ class ContribsDoiRequest(Record):
     persons: list[Person]  # AUTHORs + CONTACT corresponding author
     organizations: list[Organization]  # funders as SPONSOR orgs
     description: str  # MPContribs project description
-    doe_funded_flag: str = Field(default="N")  # Bool-like, but ELink is a `Y`/`N` str
+    # Defaults to "Y": the primary contributed-dataset path (ESA MPContribs projects) is
+    # DOE-funded. Path B community (non-DOE) projects override it back to "N".
+    doe_funded_flag: str = Field(default="Y")
     access_limitations: list[str] = Field(default_factory=lambda: ["UNL"])
-    doi_infix: str = Field(default="MPContribs")
+    # Lowercase, per the ProgramBook F.10 field mapping; matches the existing MPContribs DOIs
+    # (10.17188/mpcontribs/{osti_id}). Minted DOIs are permanent, so the case is load-bearing.
+    doi_infix: str = Field(default="mpcontribs")
     publication_date: date = Field(default_factory=date.today)
 
     @field_validator("site_unique_id")
