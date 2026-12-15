@@ -1,13 +1,19 @@
 """Offline tests for core.py logic, using tiny in-memory fakes (no network dep)."""
 
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
-from elinkapi import Record
+from elinkapi.auditlogs import AuditLog
 from elinkapi.exceptions import ConflictException
+from elinkapi.record import RecordResponse
 
 from mp_cite import (
     OstiClient,
+    OstiDoiMissing,
+    OstiReleaseFailed,
+    OstiReleasePending,
+    OstiUnknownStatus,
     contribs_site_id,
 )
 from mp_cite.settings import PROD_ENDPOINT, REVIEW_ENDPOINT, ElinkSettings
@@ -46,7 +52,7 @@ class _FakeElink:
         post_raises=None,
         single_record=None,
     ):
-        # wait_for_release: a queue of workflow_status values to hand back, in order.
+        # release_status / wait_for_release: a queue of workflow_status values, in order.
         self._statuses = list(statuses or [])
         # update_record_fields idempotency: a prebuilt record get_single_record returns (with a
         # real edit_reason/workflow_status and model_dump), instead of the status-queue stub.
@@ -68,7 +74,11 @@ class _FakeElink:
         if self._single_record is not None:
             return self._single_record
         status = self._statuses.pop(0)
-        return SimpleNamespace(osti_id=osti_id, workflow_status=status)
+        return _real_record(
+            osti_id=osti_id,
+            workflow_status=status,
+            doi="10.17188/mpcontribs/1" if status == "R" else None,
+        )
 
     def query_records(self, **kwargs):
         self.query_calls.append(kwargs)
@@ -95,10 +105,80 @@ class _FakeElink:
         return SimpleNamespace(osti_id=osti_id)
 
 
+def _real_record(*, edit_reason=None, workflow_status="R", osti_id=7, **fields):
+    """A real RecordResponse, as E-Link returns it."""
+    return RecordResponse(
+        osti_id=osti_id,
+        product_type="DA",
+        title="T",
+        edit_reason=edit_reason,
+        workflow_status=workflow_status,
+        **fields,
+    )
+
+
+# --- release_status / wait_for_release --------------------------------------------
+
+
+def test_release_status_returns_released_record():
+    osti = OstiClient(_FakeElink(statuses=["R"]))
+
+    record = osti.release_status(999)
+
+    assert isinstance(record, RecordResponse)
+    assert record.doi == "10.17188/mpcontribs/1"
+
+
+@pytest.mark.parametrize("pending", ["SA", "SR", "SO", "SV"])
+def test_release_status_pending(pending):
+    osti = OstiClient(_FakeElink(statuses=[pending]))
+
+    with pytest.raises(OstiReleasePending) as exc:
+        osti.release_status(999)
+    assert exc.value.status == pending
+
+
+@pytest.mark.parametrize("failure", ["SF", "SX"])
+def test_release_status_failed_carries_audit_message(failure):
+    record = _real_record(
+        workflow_status=failure,
+        audit_logs=[
+            AuditLog(
+                messages=["old"], status="F", type="V", audit_date=datetime(2026, 1, 1)
+            ),
+            AuditLog(
+                messages=["bad sponsor", "missing email"],
+                status="F",
+                type="V",
+                audit_date=datetime(2026, 2, 1),
+            ),
+        ],
+    )
+    osti = OstiClient(_FakeElink(single_record=record))
+
+    with pytest.raises(OstiReleaseFailed) as exc:
+        osti.release_status(7)
+    assert exc.value.status == failure
+    assert exc.value.message == "bad sponsor; missing email"  # the latest log only
+
+
+def test_release_status_released_without_doi():
+    osti = OstiClient(_FakeElink(single_record=_real_record(workflow_status="R")))
+
+    with pytest.raises(OstiDoiMissing):
+        osti.release_status(7)
+
+
+def test_release_status_unknown_status():
+    osti = OstiClient(_FakeElink(single_record=_real_record(workflow_status="ZZ")))
+
+    with pytest.raises(OstiUnknownStatus):
+        osti.release_status(7)
+
+
 def test_wait_for_release_returns_when_released(monkeypatch):
     monkeypatch.setattr("time.sleep", lambda *_: None)
-    elink = _FakeElink(statuses=["SV", "SR", "R"])
-    osti = OstiClient(elink)
+    osti = OstiClient(_FakeElink(statuses=["SV", "SR", "R"]))
 
     record = osti.wait_for_release(999, interval=0.0)
 
@@ -109,18 +189,16 @@ def test_wait_for_release_returns_when_released(monkeypatch):
 @pytest.mark.parametrize("failure", ["SF", "SX"])
 def test_wait_for_release_raises_on_terminal_failure(monkeypatch, failure):
     monkeypatch.setattr("time.sleep", lambda *_: None)
-    elink = _FakeElink(statuses=["SV", failure])
-    osti = OstiClient(elink)
+    osti = OstiClient(_FakeElink(statuses=["SV", failure]))
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(OstiReleaseFailed):
         osti.wait_for_release(999, interval=0.0)
 
 
 def test_wait_for_release_times_out(monkeypatch):
     monkeypatch.setattr("time.sleep", lambda *_: None)
     # never reaches "R"; timeout=0 trips the deadline on the first poll
-    elink = _FakeElink(statuses=["SV", "SV", "SV"])
-    osti = OstiClient(elink)
+    osti = OstiClient(_FakeElink(statuses=["SV", "SV", "SV"]))
 
     with pytest.raises(TimeoutError):
         osti.wait_for_release(999, timeout=0.0, interval=0.0)
@@ -254,17 +332,6 @@ def test_update_record_fields_precheck_false_skips_fetch():
 
 
 # --- revision idempotency (edit_reason) -------------------------------------------
-
-
-def _real_record(*, edit_reason=None, workflow_status="R", **fields):
-    """A real elinkapi.Record for the idempotency path (needs edit_reason + model_dump)."""
-    return Record(
-        product_type="DA",
-        title="T",
-        edit_reason=edit_reason,
-        workflow_status=workflow_status,
-        **fields,
-    )
 
 
 def test_update_record_fields_skips_when_already_applied():

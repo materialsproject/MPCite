@@ -7,6 +7,16 @@ from elinkapi import (
 )
 
 from mp_cite.core import OstiClient
+from mp_cite.errors import (
+    BadRequestException,
+    ConflictException,
+    ForbiddenException,
+    OstiDoiMissing,
+    OstiError,
+    OstiReleaseFailed,
+    OstiReleasePending,
+    OstiUnknownStatus,
+)
 from mp_cite.models import (
     MP_SPONSOR_IDENTIFIERS,
     MP_SPONSOR_NAME,
@@ -28,6 +38,14 @@ __all__ = [
     "MP_SPONSOR_IDENTIFIERS",
     "MinimumDARecord",
     "ContribsDoiRequest",
+    "OstiError",
+    "OstiReleasePending",
+    "OstiReleaseFailed",
+    "OstiDoiMissing",
+    "OstiUnknownStatus",
+    "BadRequestException",
+    "ConflictException",
+    "ForbiddenException",
     "get_elink_client",
     "ElinkSettings",
     "validate_site_unique_id",

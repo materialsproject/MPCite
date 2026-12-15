@@ -93,6 +93,19 @@ Returns the existing record if exactly one matches `site_unique_id`, else submit
 resp = client.find_or_create(record, state="submit")
 ```
 
+### Wait for release
+
+Release is asynchronous. `release_status(osti_id)` checks once, without waiting, and returns the released record (with its `doi`) or raises:
+
+| Exception | When | Typical handling |
+|---|---|---|
+| `OstiReleasePending` | `SA`, `SR`, `SO`, `SV` | Retry later (e.g. Dagster `RetryRequested` or a sensor) |
+| `OstiReleaseFailed` | `SF`, `SX`; `.message` has E-Link's audit-log text | Fail; needs an operator |
+| `OstiDoiMissing` | Released but no `doi` | Fail |
+| `OstiUnknownStatus` | Any other status | Fail |
+
+`wait_for_release(osti_id, timeout=..., interval=...)` loops over it with `time.sleep`, for scripts and tests. Don't block an orchestrator step with it.
+
 ### Update a DOI
 
 Re-submitting a released record creates a new revision. `precheck` refuses to patch a record mid-release (`SR`/`SO`). Passing `edit_reason` (your pipeline's publish id) records it on the revision and makes retries idempotent: if the record already carries that `edit_reason` and already holds the new values, the PATCH is skipped — so a re-run never stacks a duplicate revision.
@@ -115,9 +128,10 @@ client.update_record_fields(
 | `get_record(osti_id)` | Fetch one record |
 | `query_records(**params)` | Search E-Link (paginated iterable) |
 | `update_state(osti_id, state)` | Flip `save`/`submit` without changing fields |
-| `wait_for_release(osti_id)` | Poll until released; raises on terminal failure/timeout |
 | `delete_record(osti_id, reason)` | Delete (reason required) |
 | `.elink` | Escape hatch to the raw `elinkapi.Elink` client |
+
+OSTI rejecting a record or revision surfaces as elinkapi's `BadRequestException` or `ForbiddenException`, re-exported from `mp_cite` along with `ConflictException`.
 
 ### Authority validation
 

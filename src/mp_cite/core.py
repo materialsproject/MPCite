@@ -6,11 +6,17 @@ from urllib.parse import quote
 
 import requests
 from elinkapi.exceptions import ConflictException
-from elinkapi.record import WorkflowStatus
+from elinkapi.record import RecordResponse, WorkflowStatus
 from pydantic import TypeAdapter
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from mp_cite.errors import (
+    OstiDoiMissing,
+    OstiReleaseFailed,
+    OstiReleasePending,
+    OstiUnknownStatus,
+)
 from mp_cite.models import (
     OrganizationAuthority,
     validate_site_unique_id,
@@ -20,7 +26,6 @@ from mp_cite.settings import get_elink_client
 if TYPE_CHECKING:
     from elinkapi import Elink, Record
     from elinkapi.query import Query
-    from elinkapi.record import RecordResponse
 
     from mp_cite.settings import ElinkSettings
 
@@ -35,6 +40,22 @@ _TRANSIENT_STATUSES: frozenset[str] = frozenset(
     }
 )
 
+
+# Statuses from which a record may still be released; ``release_status`` reports them as pending.
+_PENDING_STATUSES: frozenset[str] = frozenset(
+    {
+        WorkflowStatus.Saved.value,  # "SA"
+        WorkflowStatus.SubmitReleasing.value,  # "SR"
+        WorkflowStatus.SubmitOSTI.value,  # "SO"
+        WorkflowStatus.Validated.value,  # "SV"
+    }
+)
+_FAILED_STATUSES: frozenset[str] = frozenset(
+    {
+        WorkflowStatus.FailedValidation.value,  # "SF"
+        WorkflowStatus.FailedRelease.value,  # "SX"
+    }
+)
 
 _AUTHORITY_LIST = TypeAdapter(list[OrganizationAuthority])
 
@@ -53,6 +74,13 @@ def _authority_session() -> requests.Session:
 
 
 _AUTHORITY_SESSION = _authority_session()
+
+
+def _as_response(record: Record) -> RecordResponse:
+    """Return ``record`` as a ``RecordResponse`` (it usually already is one)."""
+    if isinstance(record, RecordResponse):
+        return record
+    return RecordResponse.model_validate(record.model_dump(exclude_unset=True))
 
 
 class OstiClient:
@@ -351,50 +379,67 @@ class OstiClient:
         self._raise_if_transient(osti_id, record.workflow_status)
         return self.elink.update_record(osti_id, record, new_state)
 
+    def release_status(self, osti_id: OstiID) -> RecordResponse:
+        """Check once whether a record is released, without waiting.
+
+        For orchestrators that poll from a sensor or with retries rather than blocking:
+        catch `OstiReleasePending` to retry later, and treat the other errors as failures.
+
+        Args:
+            osti_id: OSTI ID of the record.
+
+        Returns:
+            The released record (``workflow_status`` ``R``, with a ``doi``).
+
+        Raises:
+            OstiReleasePending: The record is ``SA``, ``SR``, ``SO`` or ``SV``.
+            OstiReleaseFailed: The record is ``SF`` or ``SX``; ``message`` carries E-Link's
+                latest audit-log text.
+            OstiDoiMissing: The record is released but has no ``doi``.
+            OstiUnknownStatus: Any other ``workflow_status``.
+        """
+        record = self.get_record(osti_id)
+        status = record.workflow_status
+        if status == WorkflowStatus.Released.value:
+            if not getattr(record, "doi", None):
+                raise OstiDoiMissing(osti_id)
+            return _as_response(record)
+        if status in _PENDING_STATUSES:
+            raise OstiReleasePending(osti_id, status)
+        if status in _FAILED_STATUSES:
+            raise OstiReleaseFailed(osti_id, status, _latest_audit_message(record))
+        raise OstiUnknownStatus(osti_id, status)
+
     def wait_for_release(
         self, osti_id: OstiID, *, timeout: float = 300.0, interval: float = 10.0
-    ) -> Record:
-        """Poll a record until OSTI releases it, returning the released record.
+    ) -> RecordResponse:
+        """Block until a record is released, polling `release_status`.
 
-        Polls `get_record` until the record's ``workflow_status`` reaches
-        ``WorkflowStatus.Released``. A caller submits a record and then waits here before
-        treating the DOI as live.
+        For scripts and tests. In an orchestrator, call `release_status` from a sensor or
+        a retried step instead of sleeping here.
 
         Args:
             osti_id: OSTI ID of the record to wait on.
-            timeout: Maximum number of seconds to wait before giving up. Defaults to
-                ``300``.
+            timeout: Maximum number of seconds to wait. Defaults to ``300``.
             interval: Seconds to sleep between polls. Defaults to ``10``.
 
         Returns:
-            The record once its ``workflow_status`` is ``WorkflowStatus.Released``.
+            The released record, as `release_status` returns it.
 
         Raises:
-            RuntimeError: If the record enters a terminal failure state
-                 and so will never be released.
-            TimeoutError: If the record is not released within ``timeout`` seconds.
+            OstiReleaseFailed, OstiDoiMissing, OstiUnknownStatus: As `release_status`.
+            TimeoutError: If the record is still pending after ``timeout`` seconds.
         """
-        # WorkflowStatus is a plain Enum (not str-based) while ``workflow_status`` is a
-        # str, so compare against ``.value``, not the members themselves.
         deadline = time.monotonic() + timeout
         while True:
-            record = self.get_record(osti_id)
-            status = record.workflow_status
-            if status == WorkflowStatus.Released.value:
-                return record
-            if status in {
-                WorkflowStatus.FailedValidation.value,
-                WorkflowStatus.FailedRelease.value,
-            }:
-                raise RuntimeError(
-                    f"Record {osti_id} is in terminal failure state {status!r}; "
-                    "it will not be released."
-                )
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Record {osti_id} was not released within {timeout}s "
-                    f"(last workflow_status {status!r})."
-                )
+            try:
+                return self.release_status(osti_id)
+            except OstiReleasePending as pending:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Record {osti_id} was not released within {timeout}s "
+                        f"(last workflow_status {pending.status!r})."
+                    ) from None
             time.sleep(interval)
 
     def delete_record(self, osti_id: OstiID, reason: str) -> None:
@@ -542,3 +587,12 @@ class OstiClient:
             f"No E-Link {kind} organization matches {name!r} "
             f"(checked {len(candidates)} authoritative names)."
         )
+
+
+def _latest_audit_message(record: Record) -> str | None:
+    """E-Link's most recent audit-log text for ``record``, if it has any."""
+    logs = getattr(record, "audit_logs", None) or []
+    if not logs:
+        return None
+    latest = max(logs, key=lambda log: log.audit_date)
+    return "; ".join(latest.messages) or None
