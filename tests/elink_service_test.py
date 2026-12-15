@@ -1,6 +1,8 @@
 import os
+import uuid
 
 import pytest
+from elinkapi import Affiliation
 from elinkapi.record import RecordResponse
 
 from mp_cite import (
@@ -9,7 +11,12 @@ from mp_cite import (
     MinimumDARecord,
     Organization,
     Person,
+    RelatedIdentifier,
+    contribs_site_id,
 )
+
+# A placeholder releasing official for review-env records (never a real person's address).
+_RELEASE = Person(type="RELEASE", last_name="Official", email=["noreply@example.org"])
 
 # The canonical MP core DOE contract, in the DE-prefixed form OSTI's validator accepts. Its
 # canonical (normalized) form drops the DE- prefix.
@@ -45,7 +52,10 @@ def _submittable_contribs_request(**overrides) -> ContribsDoiRequest:
         title="mp_cite integration test — contributed dataset",
         site_url="https://contribs.materialsproject.org/projects/mp_cite_test",
         description="Temporary record created by the mp_cite test suite.",
-        persons=[Person(type="AUTHOR", first_name="Test", last_name="Author")],
+        persons=[
+            Person(type="AUTHOR", first_name="Test", last_name="Author"),
+            _RELEASE,
+        ],
         # Contributor-supplied DOE award (a real, recognized contract number so OSTI
         # accepts the submission); not the MP core sponsor identifier. OSTI enforces the
         # DOE contract number in two places independently: the record-level
@@ -144,14 +154,6 @@ def test_resolve_research_organization_live(osti_review_client):
     resolved = osti_review_client.resolve_research_organization(name)
     # The authority's canonical name is fuller (e.g. "... (LBNL), Berkeley, CA (United States)").
     assert resolved.casefold().startswith(name.casefold())
-
-
-def test_resolve_sponsor_organization_live(osti_review_client):
-    """The MP core sponsor resolves against the sponsor-org authority."""
-    resolved = osti_review_client.resolve_sponsor_organization(
-        "USDOE Office of Science (SC), Basic Energy Sciences (BES)"
-    )
-    assert resolved.casefold().startswith("usdoe office of science (sc)")
 
 
 def test_contribs_record_roundtrip(osti_review_client):
@@ -253,3 +255,77 @@ def test_patch_can_change_state_only(osti_review_client):
             osti_review_client.delete_record(osti_id, reason="mp_cite test cleanup")
         except Exception:
             pass
+
+
+def test_resolve_sponsor_organization_live(osti_review_client):
+    """The MP core sponsor resolves against the sponsor-org authority."""
+    resolved = osti_review_client.resolve_sponsor_organization(
+        "USDOE Office of Science (SC), Basic Energy Sciences (BES)"
+    )
+    assert resolved.casefold().startswith("usdoe office of science (sc)")
+
+
+def _project_record(project_id: str) -> ContribsDoiRequest:
+    return ContribsDoiRequest.for_project(
+        project_id,
+        title="mp_cite integration test — for_project",
+        description="Temporary record created by the mp_cite test suite.",
+        site_url=f"https://next-gen.materialsproject.org/contributions/{project_id}",
+        authors=[
+            Person(
+                type="AUTHOR",
+                first_name="Test",
+                last_name="Author",
+                affiliations=[Affiliation(name="Test Research Institute")],
+            )
+        ],
+        release_official=_RELEASE,
+        sponsors=[
+            Organization(
+                type="SPONSOR",
+                name="USDOE Office of Science (SC), Basic Energy Sciences (BES)",
+                identifiers=[Identifier(type="CN_DOE", value="AC02-05CH11231")],
+            )
+        ],
+        research_organizations=[
+            Organization(
+                type="RESEARCHING",
+                name="Lawrence Berkeley National Laboratory",
+                ror_id="02jbv0t02",
+            )
+        ],
+        platform_award_ids=[Identifier(type="CN_NONDOE", value="EDCBEE")],
+        keywords=["mp_cite_test"],
+        related_identifiers=[
+            RelatedIdentifier(
+                type="DOI", relation="IsSupplementTo", value="10.17188/1000001"
+            )
+        ],
+    )
+
+
+def test_for_project_record_roundtrip(osti_review_client):
+    """A ``for_project`` record saves, and its MP conventions survive a fetch.
+
+    Checks the ROR id format OSTI accepts (URL vs bare id), the ``RN`` project id, the
+    record-level award identifiers, the RELEASE person and the hashed ``site_unique_id``.
+    Draft only; deleted afterwards.
+    """
+    project_id = f"mp_cite_test_{uuid.uuid4().hex[:12]}"
+    created = osti_review_client.submit_new_record(
+        _project_record(project_id), state="save"
+    )
+    osti_id = created.osti_id
+    try:
+        fetched = osti_review_client.get_record(osti_id)
+        assert fetched.site_unique_id == contribs_site_id(project_id)
+        ids = {(i.type, i.value) for i in fetched.identifiers}
+        assert ("RN", project_id) in ids
+        assert ("CN_NONDOE", "EDCBEE") in ids
+        assert any(t == "CN_DOE" for t, _ in ids)
+        assert [p.type for p in fetched.persons].count("RELEASE") == 1
+        researching = [o for o in fetched.organizations if o.type == "RESEARCHING"]
+        # E-Link stores the bare ROR id (it rewrites the URL form to this).
+        assert [o.ror_id for o in researching] == ["02jbv0t02"]
+    finally:
+        osti_review_client.delete_record(osti_id, reason="mp_cite test cleanup")

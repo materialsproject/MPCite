@@ -1,12 +1,12 @@
 import base64
 import hashlib
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import date
-from typing import Any, Literal
+from typing import Any, Literal, Self
 from uuid import UUID
 
-from elinkapi import Identifier, Organization, Person, Record
+from elinkapi import Identifier, Organization, Person, Record, RelatedIdentifier
 from pydantic import (
     BaseModel,
     Field,
@@ -219,7 +219,6 @@ MP_SPONSOR_IDENTIFIERS = [
 """Identifiers E-Link requires on the MP core sponsor (the DOE contract number and the
 accompanying non-DOE contract number)."""
 
-
 MATERIALS_URL = "https://next-gen.materialsproject.org/materials"
 """Base of the per-material landing pages; a material DOI resolves to ``{MATERIALS_URL}/{id}``."""
 
@@ -278,12 +277,17 @@ class MinimumDARecord(Record):
 class ContribsDoiRequest(Record):
     """Submission template for an independent (non-MP-funded) MPContribs dataset DOI.
 
+    Prefer :meth:`for_project`, which fills in the ``site_unique_id``, the ``RN`` and award
+    identifiers and the ``RELEASE`` person from MP conventions.
+
     Attributes:
-        persons: AUTHORs in citation order, plus the corresponding author as
-            ``Person(type="CONTACT", email=[...])``.
+        persons: AUTHORs in citation order (at least one), exactly one ``RELEASE`` person
+            (the releasing official, with an email; E-Link requires one for lab users), and
+            optionally a corresponding author as ``Person(type="CONTACT", email=[...])``.
         organizations: Funders as ``type="SPONSOR"``, where the organization ``name``
             is the exact DOE program office (for DOE funders) and each award number is
-            an ``Identifier`` of type ``CN_DOE`` (DOE) or ``CN_NONDOE`` (non-DOE).
+            an ``Identifier`` of type ``CN_DOE`` (DOE) or ``CN_NONDOE`` (non-DOE), plus the
+            RESEARCHING organization.
         description: The MPContribs project description.
         doi_infix: The custom infix OSTI inserts into the minted DOI, defaulting to
             ``"mpcontribs"`` so contributed-dataset DOIs are branded as such (lowercase,
@@ -302,7 +306,7 @@ class ContribsDoiRequest(Record):
     # --- Required ---
     title: str  # MPContribs project title
     site_url: str  # per-contribution landing page
-    persons: list[Person]  # AUTHORs + CONTACT corresponding author
+    persons: list[Person]  # AUTHORs + one RELEASE (+ optional CONTACT)
     organizations: list[Organization]  # funders as SPONSOR orgs
     description: str  # MPContribs project description
     # Defaults to "Y": the primary contributed-dataset path (ESA MPContribs projects) is
@@ -321,6 +325,133 @@ class ContribsDoiRequest(Record):
         if value is None:
             return value
         return validate_site_unique_id(value, allowed={"contribs"})
+
+    @model_validator(mode="after")
+    def _check_persons(self) -> Self:
+        """Require at least one AUTHOR and exactly one RELEASE person with an email."""
+        if not any(p.type == "AUTHOR" for p in self.persons):
+            raise ValueError("ContribsDoiRequest needs at least one AUTHOR person.")
+        releasers = [p for p in self.persons if p.type == "RELEASE"]
+        if len(releasers) != 1:
+            raise ValueError(
+                "ContribsDoiRequest needs exactly one RELEASE person (the releasing "
+                f"official); got {len(releasers)}."
+            )
+        if not any(e for e in (releasers[0].email or [])):
+            raise ValueError(
+                "The RELEASE person needs an email; E-Link requires one for lab users."
+            )
+        return self
+
+    @classmethod
+    def for_project(
+        cls,
+        project_id: str,
+        *,
+        title: str,
+        description: str,
+        site_url: str,
+        authors: Sequence[Person],
+        release_official: Person,
+        sponsors: Sequence[Organization],
+        research_organizations: Sequence[Organization],
+        platform_award_ids: Sequence[Identifier] = (),
+        related_identifiers: Sequence[RelatedIdentifier] = (),
+        keywords: Sequence[str] = (),
+        publication_date: date | None = None,
+        **overrides: Any,
+    ) -> "ContribsDoiRequest":
+        """Build the E-Link record for an MPContribs project (ProgramBook ARCH-69 mapping).
+
+        Args:
+            project_id: The MPContribs project id. Hashed into ``site_unique_id`` with
+                :func:`contribs_site_id` and also recorded verbatim as an ``RN`` identifier,
+                since the hash cannot be reversed.
+            title: The project title.
+            description: The project description.
+            site_url: The project's landing page.
+            authors: The project's persons in citation order: ``AUTHOR``s (at least one)
+                and optionally a ``CONTACT``.
+            release_official: The releasing official. Stored with ``type="RELEASE"``; must
+                carry an email.
+            sponsors: Funders as ``type="SPONSOR"`` organizations, each award an
+                ``Identifier`` of type ``CN_DOE`` or ``CN_NONDOE`` on the organization. Their
+                ``CN_DOE`` values are repeated at record level, which OSTI requires.
+            research_organizations: The ``type="RESEARCHING"`` organizations that did the
+                work (at least one), ideally with a ``ror_id``. There is no default, so a
+                project is never attributed to an institution the caller did not name.
+            platform_award_ids: Record-level-only awards, e.g. MP's platform award
+                ``Identifier(type="CN_NONDOE", value="EDCBEE")``. Never put on a sponsor.
+            related_identifiers: Related works, e.g. ``IsSupplementTo`` publication DOIs.
+            keywords: Keywords for the record.
+            publication_date: Publication date, set once at first publication. Defaults to
+                today. ``released_to_osti_date`` is set to the same date (the ProgramBook's
+                proposed rule, not yet confirmed).
+            **overrides: Any other ``ContribsDoiRequest`` field, e.g.
+                ``doe_funded_flag="N"`` for a non-DOE project.
+
+        Returns:
+            The record, ready for :meth:`mp_cite.OstiClient.find_or_create`.
+
+        Raises:
+            ValueError: If ``project_id`` is not a valid slug, a sponsor is not
+                ``type="SPONSOR"``, ``research_organizations`` is empty or holds one that is
+                not ``type="RESEARCHING"``, or the persons fail validation.
+        """
+        for org in sponsors:
+            if org.type != "SPONSOR":
+                raise ValueError(
+                    f"sponsors must be type='SPONSOR' organizations; got {org.type!r} "
+                    f"for {org.name!r}."
+                )
+        if not research_organizations:
+            raise ValueError(
+                "research_organizations needs at least one organization; OSTI requires a "
+                "RESEARCHING organization to submit a record."
+            )
+        for org in research_organizations:
+            if org.type != "RESEARCHING":
+                raise ValueError(
+                    "research_organizations must be type='RESEARCHING' organizations; got "
+                    f"{org.type!r} for {org.name!r}."
+                )
+
+        identifiers: list[Identifier] = [Identifier(type="RN", value=project_id)]
+        seen: set[tuple[str, str]] = set()
+        for org in sponsors:
+            for ident in org.identifiers or []:
+                key = (ident.type, ident.value)
+                if ident.type == "CN_DOE" and key not in seen:
+                    seen.add(key)
+                    identifiers.append(ident.model_copy(deep=True))
+        identifiers.extend(i.model_copy(deep=True) for i in platform_award_ids)
+
+        published = publication_date or date.today()
+        fields: dict[str, Any] = {
+            "title": title,
+            "description": description,
+            "site_url": site_url,
+            "site_unique_id": contribs_site_id(project_id),
+            "identifiers": identifiers,
+            "persons": [
+                *(p.model_copy(deep=True) for p in authors),
+                release_official.model_copy(update={"type": "RELEASE"}, deep=True),
+            ],
+            "organizations": [
+                *(o.model_copy(deep=True) for o in sponsors),
+                *(o.model_copy(deep=True) for o in research_organizations),
+            ],
+            "related_identifiers": [
+                r.model_copy(deep=True) for r in related_identifiers
+            ]
+            or None,
+            "keywords": list(keywords) or None,
+            "publication_date": published,
+            # Proposed rule (ProgramBook ARCH-69): first publish date. Unconfirmed with OSTI.
+            "released_to_osti_date": published,
+        }
+        fields.update(overrides)
+        return cls(**fields)
 
 
 class OrganizationAuthority(BaseModel):

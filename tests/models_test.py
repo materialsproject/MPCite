@@ -15,6 +15,7 @@ from mp_cite import (
     core_submission_site_id,
 )
 
+_RELEASE = Person(type="RELEASE", last_name="Official", email=["release@example.org"])
 _SITE_URL = "https://next-gen.materialsproject.org/materials"
 
 
@@ -52,6 +53,7 @@ def _full_contribs_request() -> ContribsDoiRequest:
                 last_name="Lovelace",
                 email=["ada@example.org"],
             ),
+            _RELEASE,
         ],
         organizations=[
             Organization(
@@ -93,7 +95,7 @@ def test_contribs_request_doe_funded_flag_defaults_to_yes():
         title="A Contributed Dataset",
         site_url="https://contribs.materialsproject.org/projects/p",
         description="A contributed dataset.",
-        persons=[Person(type="AUTHOR", last_name="Doe")],
+        persons=[Person(type="AUTHOR", last_name="Doe"), _RELEASE],
         organizations=[Organization(type="SPONSOR", name="Some Funder")],
     )
     assert request.doe_funded_flag == "Y"
@@ -126,7 +128,7 @@ def test_contribs_request_required_fields(missing):
         title="A Contributed Dataset",
         site_url="https://contribs.materialsproject.org/projects/p",
         description="A contributed dataset.",
-        persons=[Person(type="AUTHOR", last_name="Doe")],
+        persons=[Person(type="AUTHOR", last_name="Doe"), _RELEASE],
         organizations=[Organization(type="SPONSOR", name="Some Funder")],
     )
     # the complete set is valid...
@@ -142,7 +144,7 @@ def test_contribs_request_keywords_and_related_identifiers_optional():
         title="A Contributed Dataset",
         site_url="https://contribs.materialsproject.org/projects/p",
         description="A contributed dataset.",
-        persons=[Person(type="AUTHOR", last_name="Doe")],
+        persons=[Person(type="AUTHOR", last_name="Doe"), _RELEASE],
         organizations=[Organization(type="SPONSOR", name="Some Funder")],
     )
     assert request.keywords is None
@@ -159,7 +161,7 @@ def _contribs(**overrides):
         title="A Contributed Dataset",
         site_url="https://contribs.materialsproject.org/projects/p",
         description="A contributed dataset.",
-        persons=[Person(type="AUTHOR", last_name="Doe")],
+        persons=[Person(type="AUTHOR", last_name="Doe"), _RELEASE],
         organizations=[Organization(type="SPONSOR", name="Some Funder")],
     )
     kwargs.update(overrides)
@@ -261,3 +263,142 @@ def test_minimum_da_record_explicit_site_url_wins():
 def test_minimum_da_record_requires_site_url_when_not_derivable(site_unique_id):
     with pytest.raises(ValidationError, match="site_url"):
         MinimumDARecord(title="Core Data", site_unique_id=site_unique_id)
+
+
+# --- ContribsDoiRequest persons -----------------------------------------------------
+
+
+def test_contribs_request_requires_an_author():
+    with pytest.raises(ValidationError, match="AUTHOR"):
+        _contribs(persons=[_RELEASE])
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_contribs_request_requires_exactly_one_release_person(count):
+    persons = [Person(type="AUTHOR", last_name="Doe"), *([_RELEASE] * count)]
+    with pytest.raises(ValidationError, match="exactly one RELEASE"):
+        _contribs(persons=persons)
+
+
+def test_contribs_request_release_person_needs_email():
+    no_email = Person(type="RELEASE", last_name="Official")
+    with pytest.raises(ValidationError, match="email"):
+        _contribs(persons=[Person(type="AUTHOR", last_name="Doe"), no_email])
+
+
+# --- ContribsDoiRequest.for_project --------------------------------------------------
+
+
+def _for_project(**overrides):
+    kwargs = dict(
+        title="ESA GC CO2RR B30",
+        description="Gas chromatography of CO2 reduction.",
+        site_url="https://next-gen.materialsproject.org/contributions/esa_gc_co2rr_b30",
+        authors=[Person(type="AUTHOR", first_name="Ada", last_name="Lovelace")],
+        release_official=Person(
+            type="RELEASE", last_name="Official", email=["release@example.org"]
+        ),
+        sponsors=[
+            Organization(
+                type="SPONSOR",
+                name="USDOE Office of Science (SC)",
+                identifiers=[Identifier(type="CN_DOE", value="AC02-05CH11231")],
+            ),
+            Organization(
+                type="SPONSOR",
+                name="USDOE Office of Science (SC), Basic Energy Sciences (BES)",
+                identifiers=[
+                    Identifier(type="CN_DOE", value="AC02-05CH11231"),  # duplicate
+                    Identifier(type="CN_NONDOE", value="GRANT-1"),
+                ],
+            ),
+        ],
+        research_organizations=[
+            Organization(
+                type="RESEARCHING", name="Test Research Institute", ror_id="05gq02987"
+            )
+        ],
+        platform_award_ids=[Identifier(type="CN_NONDOE", value="EDCBEE")],
+    )
+    kwargs.update(overrides)
+    return ContribsDoiRequest.for_project("esa_gc_co2rr_b30", **kwargs)
+
+
+def test_for_project_hashes_site_unique_id():
+    record = _for_project()
+    assert record.site_unique_id == contribs_site_id("esa_gc_co2rr_b30")
+
+
+def test_for_project_identifiers():
+    record = _for_project()
+    assert [(i.type, i.value) for i in record.identifiers] == [
+        ("RN", "esa_gc_co2rr_b30"),  # the project id, since the hash is one-way
+        ("CN_DOE", "AC02-05CH11231"),  # sponsor CN_DOE repeated at record level, once
+        ("CN_NONDOE", "EDCBEE"),  # platform award, record level only
+    ]
+    # Sponsor-level non-DOE awards stay on the sponsor; the platform award never goes there.
+    sponsor_ids = [
+        i.value
+        for o in record.organizations
+        if o.type == "SPONSOR"
+        for i in o.identifiers or []
+    ]
+    assert "EDCBEE" not in sponsor_ids
+
+
+def test_for_project_persons_and_research_org():
+    record = _for_project()
+    assert [p.type for p in record.persons] == ["AUTHOR", "RELEASE"]
+    researching = [o for o in record.organizations if o.type == "RESEARCHING"]
+    assert [(o.name, o.ror_id) for o in researching] == [
+        ("Test Research Institute", "05gq02987")
+    ]
+
+
+def test_for_project_requires_research_organizations():
+    # No default: omitting it must fail rather than attribute the work to LBNL.
+    with pytest.raises(TypeError, match="research_organizations"):
+        ContribsDoiRequest.for_project(
+            "esa_gc_co2rr_b30",
+            title="T",
+            description="D",
+            site_url=_SITE_URL,
+            authors=[Person(type="AUTHOR", last_name="Doe")],
+            release_official=_RELEASE,
+            sponsors=[],
+        )
+
+
+def test_for_project_dates_and_optional_lists():
+    record = _for_project()
+    assert record.released_to_osti_date == record.publication_date
+    assert record.keywords is None
+    assert record.related_identifiers is None
+
+
+def test_for_project_overrides():
+    record = _for_project(doe_funded_flag="N", keywords=["gc"])
+    assert record.doe_funded_flag == "N"
+    assert record.keywords == ["gc"]
+
+
+def test_for_project_rejects_non_sponsor_org():
+    with pytest.raises(ValueError, match="SPONSOR"):
+        _for_project(sponsors=[Organization(type="RESEARCHING", name="X")])
+
+
+def test_for_project_rejects_empty_research_organizations():
+    with pytest.raises(ValueError, match="at least one"):
+        _for_project(research_organizations=[])
+
+
+def test_for_project_rejects_non_researching_org():
+    with pytest.raises(ValueError, match="RESEARCHING"):
+        _for_project(research_organizations=[Organization(type="SPONSOR", name="X")])
+
+
+def test_for_project_does_not_mutate_inputs():
+    authors = [Person(type="AUTHOR", last_name="Doe")]
+    record = _for_project(authors=authors)
+    record.persons[0].last_name = "Changed"
+    assert authors[0].last_name == "Doe"

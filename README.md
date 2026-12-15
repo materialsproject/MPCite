@@ -27,7 +27,7 @@ Build a client with `OstiClient.for_review()` or `OstiClient.for_production()`.
 Both are `elinkapi.Record` subclasses with MP defaults baked in.
 
 - **`MinimumDARecord`**: core DOI. `title` is required. The LBNL-MP org, DOE sponsor and Persson author are defaulted. `site_url` defaults to the material's own page (`…/materials/mp-149`) when `site_unique_id` is a bare material id; otherwise pass it.
-- **`ContribsDoiRequest`** - MPContribs DOI. Caller supplies authors, funders, landing page, and description.
+- **`ContribsDoiRequest`**: MPContribs DOI. Build it with **`ContribsDoiRequest.for_project(project_id, ...)`**, which sets the hashed `site_unique_id`, an `RN` identifier holding the project id, the sponsors' `CN_DOE` numbers repeated at record level (OSTI requires both), any platform award (`CN_NONDOE`, record level only) and the `RELEASE` person. `research_organizations` is required: name the institutions that did the work (there is no LBNL default). The model requires at least one `AUTHOR` and exactly one `RELEASE` person with an email.
 
 ### `site_unique_id`
 
@@ -57,16 +57,32 @@ client.submit_new_record(record, state="submit")  # live; use "save" to draft
 ### Mint an MPContribs DOI
 
 ```python
-from mp_cite import OstiClient, ContribsDoiRequest, Person, Organization
+from mp_cite import ContribsDoiRequest, Identifier, Organization, Person
 
-record = ContribsDoiRequest(
+record = ContribsDoiRequest.for_project(
+    "esa_gc_co2rr_b30",
     title="Foo",
-    site_url="https://next-gen.materialsproject.org/contribs/projects/foo",
-    persons=[Person(type="CONTACT", last_name="Foley")],
-    organizations=[Organization(type="SPONSOR", name="LBNL")],
     description="FooBar",
+    site_url="https://next-gen.materialsproject.org/contributions/esa_gc_co2rr_b30",
+    authors=[Person(type="AUTHOR", first_name="Ada", last_name="Lovelace")],
+    release_official=Person(type="RELEASE", last_name="Official", email=["official@lbl.gov"]),
+    sponsors=[
+        Organization(
+            type="SPONSOR",
+            name="USDOE Office of Science (SC)",
+            identifiers=[Identifier(type="CN_DOE", value="AC02-05CH11231")],
+        )
+    ],
+    research_organizations=[
+        Organization(
+            type="RESEARCHING",
+            name="Lawrence Berkeley National Laboratory",
+            ror_id="02jbv0t02",
+        )
+    ],
+    platform_award_ids=[Identifier(type="CN_NONDOE", value="EDCBEE")],
 )
-client.submit_new_record(record, state="submit")
+resp = client.find_or_create(record, state="submit")
 ```
 
 ### Idempotent mint
