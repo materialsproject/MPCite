@@ -1,6 +1,7 @@
 """Tests for the site_unique_id contract (mp_cite.site_id)."""
 
 import base64
+import hashlib
 from uuid import UUID
 
 import pytest
@@ -17,6 +18,7 @@ _UUID = "12345678-1234-5678-1234-567812345678"
 # A hyphenated UUID is 36 chars, so core-sub: + UUID (45) overflows OSTI's 36-char cap; the
 # builder base32-encodes the 16 bytes into 26 chars (total 35) with no loss.
 _CORE_SUB_ID = core_submission_site_id(_UUID)
+_CONTRIBS_ID = contribs_site_id("my_project")
 
 
 def _decode_core_sub(site_id: str) -> UUID:
@@ -43,22 +45,38 @@ def test_core_submission_site_id_rejects_non_uuid():
         core_submission_site_id("not-a-uuid")
 
 
-def test_contribs_site_id_valid_and_invalid():
-    assert contribs_site_id("carrier_transport") == "contribs:carrier_transport"
+def test_contribs_site_id_hashes_project_id():
+    built = contribs_site_id("carrier_transport")
+    # first 16 bytes of SHA-256, lowercase unpadded base32
+    digest = hashlib.sha256(b"carrier_transport").digest()[:16]
+    expected = base64.b32encode(digest).decode().rstrip("=").lower()
+    assert built == f"contribs:{expected}"
+    assert len(built) == 35
+    assert validate_site_unique_id(built) == built
+
+
+def test_contribs_site_id_is_deterministic_and_case_sensitive():
+    assert contribs_site_id("Proj") == contribs_site_id("Proj")
+    assert contribs_site_id("Proj") != contribs_site_id("proj")
+
+
+def test_contribs_site_id_rejects_invalid_slugs():
     for bad in ["", "has space", "has:colon"]:
         with pytest.raises(ValueError):
             contribs_site_id(bad)
 
 
-def test_contribs_site_id_rejects_overlong_project_id():
-    # A slug has no lossless shortening, so an over-long one is rejected, not truncated.
-    with pytest.raises(ValueError):
-        contribs_site_id("a" * 50)
-    # The longest slug that still fits the cap is accepted.
-    budget = MAX_SITE_UNIQUE_ID_LEN - len("contribs:")
-    built = contribs_site_id("a" * budget)
-    assert len(built) == MAX_SITE_UNIQUE_ID_LEN
-    assert validate_site_unique_id(built) == built
+def test_contribs_site_id_fits_cap_for_any_length():
+    # Hashing removes the old 27-char limit on project ids.
+    for project_id in ["a", "a" * 27, "a" * 28, "a" * 500]:
+        built = contribs_site_id(project_id)
+        assert len(built) == 35 <= MAX_SITE_UNIQUE_ID_LEN
+
+
+def test_contribs_site_id_distinguishes_shared_prefixes():
+    # Long ids that agree on any prefix still get different site_unique_ids.
+    base = "esa_gc_co2rr_" + "x" * 40
+    assert contribs_site_id(base + "_a") != contribs_site_id(base + "_b")
 
 
 def test_validate_rejects_over_length_id():
@@ -89,7 +107,7 @@ def test_material_site_id_invalid(bad):
     "value",
     [
         _CORE_SUB_ID,  # base32-encoded UUID payload
-        "contribs:my_project",
+        _CONTRIBS_ID,  # hashed project id payload
         "mp-1234",
         "mvc-7",
     ],
@@ -99,7 +117,8 @@ def test_validate_accepts_each_form(value):
 
 
 @pytest.mark.parametrize(
-    "value", ["", "no-namespace", "core-sub:nope", "contribs:bad id"]
+    "value",
+    ["", "no-namespace", "core-sub:nope", "contribs:bad id", "contribs:my_project"],
 )
 def test_validate_rejects_malformed(value):
     with pytest.raises(ValueError):
@@ -114,12 +133,9 @@ def test_validate_rejects_none():
 def test_validate_allowed_subset_rejects_other_namespace():
     # well-formed contribs id, but only material is permitted here
     with pytest.raises(ValueError):
-        validate_site_unique_id("contribs:my_project", allowed={"material"})
+        validate_site_unique_id(_CONTRIBS_ID, allowed={"material"})
     # the same id passes when its namespace is allowed
-    assert (
-        validate_site_unique_id("contribs:my_project", allowed={"contribs"})
-        == "contribs:my_project"
-    )
+    assert validate_site_unique_id(_CONTRIBS_ID, allowed={"contribs"}) == _CONTRIBS_ID
 
 
 # --- malformed / malicious inputs -------------------------------------------------
@@ -162,7 +178,7 @@ def test_contribs_site_id_rejects_injection_payloads():
 
 @pytest.mark.parametrize(
     "bad",
-    ["mp-1234\n", "mvc-7\n", "contribs:my_project\n"],
+    ["mp-1234\n", "mvc-7\n", _CONTRIBS_ID + "\n"],
 )
 def test_validate_rejects_trailing_newline(bad):
     with pytest.raises(ValueError):

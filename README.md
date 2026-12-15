@@ -35,11 +35,11 @@ The idempotency key used by `find_or_create` to avoid duplicate DOIs. Namespaced
 
 | Helper | Format |
 |---|---|
-| `core_submission_site_id(uuid)` | `core-sub:<base32-uuid>` |
-| `contribs_site_id(project_id)` | `contribs:<slug>` |
+| `core_submission_site_id(uuid)` | `core-sub:<base32 of the UUID>` |
+| `contribs_site_id(project_id)` | `contribs:<base32 of the first 16 bytes of sha256(project_id)>` |
 | `material_site_id("mp-149")` | `mp-149` (bare, validated) |
 
-OSTI's server caps `site_unique_id` at **36 characters** (`elinkapi` itself does not enforce this). A full `core-sub:<hyphenated-uuid>` is 45 chars, so `core_submission_site_id` **base32-encodes** the UUID's 16 bytes (26 chars; total 35) — lossless, so no uniqueness is lost. A contribs slug has no lossless shortening, so `contribs_site_id` **raises** if the prefixed id would exceed 36 chars (shorten the project id instead). `validate_site_unique_id` rejects any id over 36 chars. Templates validate this field on assignment (Core accepts `core-sub:`/material, Contribs accepts `contribs:`).
+OSTI's server caps `site_unique_id` at **36 characters** (`elinkapi` itself does not enforce this). Both prefixed forms carry a 26-char base32 payload of 16 bytes, so they are always 35 chars. `core-sub:` encodes the UUID losslessly. `contribs:` **hashes** the project id, so a project id of any length fits, and ids sharing a prefix never collide. The hash is one-way: recompute it from the project id for lookups, and read the project id back from the record's `RN` identifier. `validate_site_unique_id` rejects malformed or over-long ids, including the old raw `contribs:<slug>` form. Templates validate this field (Core accepts `core-sub:`/material, Contribs accepts `contribs:`).
 
 ## Usage
 

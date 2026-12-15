@@ -6,7 +6,10 @@ import pytest
 from elinkapi import Record
 from elinkapi.exceptions import ConflictException
 
-from mp_cite import OstiClient
+from mp_cite import (
+    OstiClient,
+    contribs_site_id,
+)
 from mp_cite.settings import PROD_ENDPOINT, REVIEW_ENDPOINT, ElinkSettings
 
 
@@ -123,26 +126,30 @@ def test_wait_for_release_times_out(monkeypatch):
         osti.wait_for_release(999, timeout=0.0, interval=0.0)
 
 
+# --- find_or_create ----------------------------------------------------------------
+
+_SID = contribs_site_id("proj_a")
+
+
 def test_find_or_create_creates_when_absent():
-    created = _rec("contribs:proj_a", osti_id=1)
+    created = _rec(_SID, osti_id=1)
     elink = _FakeElink(query_result=_FakeQuery([]), created=created)
     osti = OstiClient(elink)
-    record = _rec("contribs:proj_a")
+    record = _rec(_SID)
 
     result = osti.find_or_create(record, state="save")
 
     assert result is created
     assert elink.post_calls == [(record, "save")]
-    assert elink.query_calls == [{"site_unique_id": "contribs:proj_a"}]
+    assert elink.query_calls == [{"site_unique_id": _SID}]
 
 
 def test_find_or_create_returns_existing_without_posting():
-    existing = _rec("contribs:proj_a", osti_id=42)
+    existing = _rec(_SID, osti_id=42)
     elink = _FakeElink(query_result=_FakeQuery([existing]))
     osti = OstiClient(elink)
-    record = _rec("contribs:proj_a")
 
-    result = osti.find_or_create(record)
+    result = osti.find_or_create(_rec(_SID))
 
     assert result is existing
     assert elink.post_calls == []  # no write when a record already exists
@@ -151,40 +158,38 @@ def test_find_or_create_returns_existing_without_posting():
 def test_find_or_create_ignores_substring_matches():
     # The site_unique_id query can substring-match; only an *exact* match counts, so near
     # matches must not be adopted -- the record is created (ProgramBook F.10, assumption A5).
-    near_misses = _FakeQuery(
-        [_rec("contribs:proj_a_v2", osti_id=7), _rec("contribs:proj_about", osti_id=8)]
-    )
-    created = _rec("contribs:proj_a", osti_id=1)
+    near_misses = _FakeQuery([_rec(_SID + "x", osti_id=7), _rec("x" + _SID, osti_id=8)])
+    created = _rec(_SID, osti_id=1)
     elink = _FakeElink(query_result=near_misses, created=created)
     osti = OstiClient(elink)
 
-    result = osti.find_or_create(_rec("contribs:proj_a"))
+    result = osti.find_or_create(_rec(_SID))
 
     assert result is created
     assert len(elink.post_calls) == 1  # created, because no exact match existed
 
 
 def test_find_or_create_raises_on_duplicate_matches():
-    dupes = [_rec("contribs:proj_a", osti_id=1), _rec("contribs:proj_a", osti_id=2)]
+    dupes = [_rec(_SID, osti_id=1), _rec(_SID, osti_id=2)]
     elink = _FakeElink(query_result=_FakeQuery(dupes))
     osti = OstiClient(elink)
 
     with pytest.raises(RuntimeError):
-        osti.find_or_create(_rec("contribs:proj_a"))
+        osti.find_or_create(_rec(_SID))
     assert elink.post_calls == []
 
 
 def test_find_or_create_adopts_existing_on_conflict():
     # First lookup finds nothing, so it POSTs; the POST 409s (id already taken by a racing
     # create), so the follow-up lookup adopts the now-existing record (idempotent creation).
-    existing = _rec("contribs:proj_a", osti_id=99)
+    existing = _rec(_SID, osti_id=99)
     elink = _FakeElink(
         query_results=[_FakeQuery([]), _FakeQuery([existing])],
         post_raises=ConflictException("duplicate site_unique_id"),
     )
     osti = OstiClient(elink)
 
-    result = osti.find_or_create(_rec("contribs:proj_a"))
+    result = osti.find_or_create(_rec(_SID))
 
     assert result is existing
     assert len(elink.post_calls) == 1  # the POST that 409'd
@@ -200,16 +205,15 @@ def test_find_or_create_conflict_without_match_raises():
     osti = OstiClient(elink)
 
     with pytest.raises(RuntimeError):
-        osti.find_or_create(_rec("contribs:proj_a"))
+        osti.find_or_create(_rec(_SID))
 
 
 def test_find_or_create_requires_site_unique_id():
     elink = _FakeElink(query_result=_FakeQuery([]))
     osti = OstiClient(elink)
-    record = _rec(None)
 
     with pytest.raises(ValueError):
-        osti.find_or_create(record)
+        osti.find_or_create(_rec(None))
     assert elink.query_calls == []  # fails before any lookup
 
 

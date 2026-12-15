@@ -11,6 +11,7 @@ from mp_cite import (
     Organization,
     Person,
     RelatedIdentifier,
+    contribs_site_id,
     core_submission_site_id,
 )
 
@@ -168,14 +169,22 @@ def test_minimum_da_record_accepts_core_namespaces(site_unique_id):
 
 
 def test_minimum_da_record_rejects_contribs_namespace():
-    with pytest.raises(ValidationError):
-        MinimumDARecord(title="Core Data", site_unique_id="contribs:some_project")
+    with pytest.raises(ValidationError, match="not allowed"):
+        MinimumDARecord(
+            title="Core Data",
+            site_unique_id=contribs_site_id("some_project"),
+        )
 
 
 def test_contribs_request_accepts_contribs_namespace():
-    assert _contribs(site_unique_id="contribs:my_project").site_unique_id == (
-        "contribs:my_project"
-    )
+    sid = contribs_site_id("my_project")
+    assert _contribs(site_unique_id=sid).site_unique_id == sid
+
+
+def test_contribs_request_rejects_raw_project_slug():
+    # The pre-hashing form is no longer a valid contribs id.
+    with pytest.raises(ValidationError, match="contribs_site_id"):
+        _contribs(site_unique_id="contribs:my_project")
 
 
 @pytest.mark.parametrize("bad", ["mp-1234", core_submission_site_id(_UUID), "bare"])
