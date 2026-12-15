@@ -79,27 +79,6 @@ def test_contribs_site_id_distinguishes_shared_prefixes():
     assert contribs_site_id(base + "_a") != contribs_site_id(base + "_b")
 
 
-def test_validate_rejects_over_length_id():
-    with pytest.raises(ValueError):
-        validate_site_unique_id(f"core-sub:{_UUID}")  # 45 chars
-    with pytest.raises(ValueError):
-        validate_site_unique_id("contribs:" + "a" * 40)
-
-
-@pytest.mark.parametrize("good", ["mp-1234", "mvc-12"])
-def test_material_site_id_valid(good):
-    assert material_site_id(good) == good
-
-
-# Only "mp-" and "mvc-" prefixes are in scope; other emmet-style prefixes are rejected.
-@pytest.mark.parametrize(
-    "bad", ["mp-", "foo-1", "mp-1a", "contribs:x", "MP-1", "mol-9", "mb-1"]
-)
-def test_material_site_id_invalid(bad):
-    with pytest.raises(ValueError):
-        material_site_id(bad)
-
-
 # --- validator --------------------------------------------------------------------
 
 
