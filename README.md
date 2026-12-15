@@ -161,3 +161,5 @@ Read-only helpers that check a record's values against OSTI's authority/validati
 ```bash
 uv run pytest
 ```
+
+Live tests run against the E-Link review environment when `ELINK_REVIEW_API_TOKEN` is set, and are skipped otherwise. They create draft records and delete them. Set `ELINK_RUN_RELEASE_TESTS=1` to also run the tests that submit records for release (the release-and-revise test can take about 10 minutes).
