@@ -4,9 +4,11 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+from elinkapi import Organization, Person, Record, RelatedIdentifier
 from elinkapi.auditlogs import AuditLog
 from elinkapi.exceptions import ConflictException
 from elinkapi.record import RecordResponse
+from pydantic import ValidationError
 
 from mp_cite import (
     OstiClient,
@@ -14,6 +16,8 @@ from mp_cite import (
     OstiReleaseFailed,
     OstiReleasePending,
     OstiUnknownStatus,
+    RecordAppend,
+    RecordUpdate,
     contribs_site_id,
 )
 from mp_cite.settings import PROD_ENDPOINT, REVIEW_ENDPOINT, ElinkSettings
@@ -51,12 +55,14 @@ class _FakeElink:
         created=None,
         post_raises=None,
         single_record=None,
+        revisions=None,
     ):
         # release_status / wait_for_release: a queue of workflow_status values, in order.
         self._statuses = list(statuses or [])
-        # update_record_fields idempotency: a prebuilt record get_single_record returns (with a
-        # real edit_reason/workflow_status and model_dump), instead of the status-queue stub.
+        # update_record: a prebuilt record get_single_record returns every call.
         self._single_record = single_record
+        # Revision history: {revision_number: record}, for the edit_reason walk.
+        self._revisions = dict(revisions or {})
         # find_or_create: the Query returned per call. ``query_results`` is a sequence consumed
         # one per query_records call (clamped at the last), for flows that look up twice (e.g.
         # the 409 adopt path); ``query_result`` is a single Query returned every call.
@@ -68,7 +74,7 @@ class _FakeElink:
         self.post_calls = []
         self.query_calls = []
         self.patch_calls = []
-        self.update_calls = []
+        self.revision_fetches = []
 
     def get_single_record(self, osti_id):
         if self._single_record is not None:
@@ -79,6 +85,13 @@ class _FakeElink:
             workflow_status=status,
             doi="10.17188/mpcontribs/1" if status == "R" else None,
         )
+
+    def get_all_revisions(self, osti_id):
+        return [SimpleNamespace(revision=n) for n in self._revisions]
+
+    def get_revision_by_number(self, osti_id, number):
+        self.revision_fetches.append(number)
+        return self._revisions[number]
 
     def query_records(self, **kwargs):
         self.query_calls.append(kwargs)
@@ -98,10 +111,6 @@ class _FakeElink:
 
     def patch_json(self, osti_id, jsonpatch, state):
         self.patch_calls.append((osti_id, jsonpatch, state))
-        return SimpleNamespace(osti_id=osti_id)
-
-    def update_record(self, osti_id, record, state):
-        self.update_calls.append((osti_id, state))
         return SimpleNamespace(osti_id=osti_id)
 
 
@@ -295,13 +304,16 @@ def test_find_or_create_requires_site_unique_id():
     assert elink.query_calls == []  # fails before any lookup
 
 
+# --- update_record: state, guards, op building -----------------------------------
+
+
 @pytest.mark.parametrize("settled", ["SA", "SV", "R", "SF", "SX"])
-def test_update_record_fields_patches_from_any_settled_state(settled):
+def test_update_record_patches_from_any_settled_state(settled):
     # A released ("R") record revises the same way a draft does: one PATCH, new revision.
     elink = _FakeElink(statuses=[settled])
     osti = OstiClient(elink)
 
-    osti.update_record_fields(42, {"title": "New"}, state="submit")
+    osti.update_record(42, RecordUpdate(title="New"), state="submit")
 
     assert elink.patch_calls == [
         (42, [{"op": "add", "path": "/title", "value": "New"}], "submit")
@@ -309,120 +321,286 @@ def test_update_record_fields_patches_from_any_settled_state(settled):
 
 
 @pytest.mark.parametrize("transient", ["SR", "SO"])
-def test_update_record_fields_rejected_mid_release(transient):
+def test_update_record_rejected_mid_release(transient):
     elink = _FakeElink(statuses=[transient])
     osti = OstiClient(elink)
 
     with pytest.raises(RuntimeError):
-        osti.update_record_fields(42, {"title": "New"})
+        osti.update_record(42, RecordUpdate(title="New"), state="submit")
     assert elink.patch_calls == []  # never patched while mid-release
 
 
-def test_update_record_fields_precheck_false_skips_fetch():
-    # No statuses queued, so any pre-check fetch would IndexError; a clean patch proves
-    # the fetch was skipped.
-    elink = _FakeElink(statuses=[])
-    osti = OstiClient(elink)
+def test_update_record_state_is_required():
+    osti = OstiClient(_FakeElink(statuses=["SA"]))
 
-    osti.update_record_fields(42, {"title": "New"}, precheck=False)
+    with pytest.raises(ValidationError, match="state"):
+        osti.update_record(42, RecordUpdate(title="New"))  # type: ignore[call-arg]
 
-    assert elink.patch_calls == [
-        (42, [{"op": "add", "path": "/title", "value": "New"}], "save")
+
+def test_update_record_rejects_unknown_state():
+    elink = _FakeElink(statuses=["SA"])
+
+    with pytest.raises(ValidationError, match="state"):
+        OstiClient(elink).update_record(42, state="release")  # type: ignore[arg-type]
+    assert elink.patch_calls == []
+
+
+def test_update_record_refuses_save_on_released_record():
+    elink = _FakeElink(statuses=["R"])
+
+    with pytest.raises(ValueError, match="released"):
+        OstiClient(elink).update_record(42, RecordUpdate(title="New"), state="save")
+    assert elink.patch_calls == []
+
+
+def test_update_record_allows_save_on_draft():
+    elink = _FakeElink(statuses=["SA"])
+
+    OstiClient(elink).update_record(42, RecordUpdate(title="New"), state="save")
+
+    assert elink.patch_calls[0][2] == "save"
+
+
+def test_update_record_state_only_sends_empty_patch():
+    # No content and no edit_reason: an empty patch at the state URL only moves the state.
+    elink = _FakeElink(statuses=["SA"])
+
+    OstiClient(elink).update_record(42, state="submit")
+
+    assert elink.patch_calls == [(42, [], "submit")]
+
+
+def test_update_record_dumps_nested_models():
+    elink = _FakeElink(statuses=["SA"])
+    rel = RelatedIdentifier(type="DOI", relation="IsSupplementTo", value="10.1/x")
+
+    OstiClient(elink).update_record(
+        42, RecordUpdate(related_identifiers=[rel]), state="submit"
+    )
+
+    (_id, ops, _state) = elink.patch_calls[0]
+    assert ops == [
+        {
+            "op": "add",
+            "path": "/related_identifiers",
+            "value": [{"type": "DOI", "relation": "IsSupplementTo", "value": "10.1/x"}],
+        }
     ]
 
 
-# --- revision idempotency (edit_reason) -------------------------------------------
+@pytest.mark.parametrize("model", [RecordUpdate, RecordAppend])
+def test_update_models_reject_unknown_fields(model):
+    with pytest.raises(ValidationError):
+        model(titel="typo")
 
 
-def test_update_record_fields_skips_when_already_applied():
-    # Same edit_reason AND the field already holds the desired value -> no PATCH (idempotent).
-    record = _real_record(edit_reason="pub-1", description="X")
+def test_record_append_has_only_list_fields():
+    with pytest.raises(ValidationError):
+        RecordAppend(title="not a list field")
+
+
+# --- update_record: append ----------------------------------------------------------
+
+
+def _rel(value):
+    return RelatedIdentifier(type="DOI", relation="IsSupplementTo", value=value)
+
+
+def test_append_uses_dash_path_for_new_items_only():
+    record = _real_record(
+        workflow_status="SA", keywords=["a"], related_identifiers=[_rel("10.1/a")]
+    )
     elink = _FakeElink(single_record=record)
-    osti = OstiClient(elink)
 
-    result = osti.update_record_fields(
-        7, {"description": "X"}, state="submit", edit_reason="pub-1"
+    OstiClient(elink).append_to_record(
+        7,
+        RecordAppend(keywords=["a", "b"], related_identifiers=[_rel("10.1/b")]),
+        state="submit",
+    )
+
+    (_id, ops, _state) = elink.patch_calls[0]
+    assert ops == [
+        {"op": "add", "path": "/keywords/-", "value": "b"},  # "a" already held
+        {
+            "op": "add",
+            "path": "/related_identifiers/-",
+            "value": {"type": "DOI", "relation": "IsSupplementTo", "value": "10.1/b"},
+        },
+    ]
+
+
+def test_append_creates_list_when_absent():
+    # ``/-`` needs an existing array, so an empty field is created whole.
+    elink = _FakeElink(single_record=_real_record(workflow_status="SA"))
+
+    OstiClient(elink).append_to_record(
+        7, RecordAppend(keywords=["a", "b"]), state="submit"
+    )
+
+    (_id, ops, _state) = elink.patch_calls[0]
+    assert ops == [{"op": "add", "path": "/keywords", "value": ["a", "b"]}]
+
+
+def test_append_matches_items_ignoring_server_filled_fields():
+    # E-Link may fill keys the caller never set (e.g. contributor_type on a person); an
+    # item matches when every key the caller set matches.
+    held = Person(type="AUTHOR", last_name="Doe", contributor_type="Researcher")
+    elink = _FakeElink(single_record=_real_record(workflow_status="SA", persons=[held]))
+
+    OstiClient(elink).append_to_record(
+        7,
+        RecordAppend(persons=[Person(type="AUTHOR", last_name="Doe")]),
+        state="submit",
+    )
+
+    assert elink.patch_calls == []  # nothing new to append; no empty revision
+
+
+def test_append_and_changes_on_same_field_raises():
+    elink = _FakeElink(statuses=["SA"])
+
+    with pytest.raises(ValueError, match="both"):
+        OstiClient(elink).update_record(
+            7,
+            RecordUpdate(keywords=["x"]),
+            append=RecordAppend(keywords=["y"]),
+            state="submit",
+        )
+    assert elink.patch_calls == []
+
+
+def test_set_and_append_go_out_in_one_patch():
+    record = _real_record(workflow_status="R", keywords=["a"], description="OLD")
+    elink = _FakeElink(single_record=record)
+
+    OstiClient(elink).update_record(
+        7,
+        RecordUpdate(description="NEW"),
+        append=RecordAppend(keywords=["b"]),
+        state="submit",
+        edit_reason="pub-1",
+    )
+
+    assert len(elink.patch_calls) == 1  # one revision
+    (_id, ops, _state) = elink.patch_calls[0]
+    assert ops == [
+        {"op": "add", "path": "/description", "value": "NEW"},
+        {"op": "add", "path": "/keywords/-", "value": "b"},
+        {"op": "add", "path": "/edit_reason", "value": "pub-1"},
+    ]
+
+
+# --- update_record: idempotent pre-check (edit_reason) -----------------------------
+
+
+def test_skips_when_current_revision_has_edit_reason_and_values():
+    record = _real_record(edit_reason="pub-1", description="X", revision=3)
+    elink = _FakeElink(single_record=record, revisions={1: None, 2: None, 3: record})
+
+    result = OstiClient(elink).update_record(
+        7, RecordUpdate(description="X"), state="submit", edit_reason="pub-1"
     )
 
     assert result is record
-    assert elink.patch_calls == []  # already applied; nothing re-sent
+    assert elink.patch_calls == []
+    assert elink.revision_fetches == []  # settled by the current record alone
 
 
-def test_update_record_fields_patches_when_fields_differ():
-    # Same edit_reason but the content changed -> still PATCHes (not a no-op).
+def test_patches_when_values_differ_even_with_same_edit_reason():
     record = _real_record(edit_reason="pub-1", description="OLD")
     elink = _FakeElink(single_record=record)
-    osti = OstiClient(elink)
 
-    osti.update_record_fields(7, {"description": "NEW"}, edit_reason="pub-1")
-
-    assert len(elink.patch_calls) == 1
-
-
-def test_update_record_fields_patches_when_edit_reason_differs():
-    # Fields match, but no revision carries this edit_reason yet -> PATCHes.
-    record = _real_record(edit_reason="pub-0", description="X")
-    elink = _FakeElink(single_record=record)
-    osti = OstiClient(elink)
-
-    osti.update_record_fields(7, {"description": "X"}, edit_reason="pub-1")
+    OstiClient(elink).update_record(
+        7, RecordUpdate(description="NEW"), state="submit", edit_reason="pub-1"
+    )
 
     assert len(elink.patch_calls) == 1
 
 
-def test_update_record_fields_includes_edit_reason_in_patch():
-    record = _real_record(edit_reason="pub-0", description="X")
-    elink = _FakeElink(single_record=record)
-    osti = OstiClient(elink)
+def test_walks_older_revisions_for_edit_reason():
+    # Values already match, the current revision has another reason (a later edit), but an
+    # older revision carries pub-1 -> already applied, skip. Walk is newest-first.
+    current = _real_record(edit_reason="manual fix", description="X", revision=3)
+    elink = _FakeElink(
+        single_record=current,
+        revisions={
+            1: _real_record(edit_reason="create"),
+            2: _real_record(edit_reason="pub-1"),
+            3: current,
+        },
+    )
 
-    osti.update_record_fields(7, {"description": "NEW"}, edit_reason="pub-1")
+    OstiClient(elink).update_record(
+        7, RecordUpdate(description="X"), state="submit", edit_reason="pub-1"
+    )
 
-    (_osti_id, ops, _state) = elink.patch_calls[0]
+    assert elink.patch_calls == []
+    assert elink.revision_fetches == [2]  # skipped current (3), stopped at the match
+
+
+def test_patches_when_no_revision_has_edit_reason():
+    # Values match but this publish never made a revision -> PATCH, so the publish id
+    # lands in OSTI's history.
+    current = _real_record(edit_reason="pub-0", description="X", revision=2)
+    elink = _FakeElink(
+        single_record=current,
+        revisions={1: _real_record(edit_reason="create"), 2: current},
+    )
+
+    OstiClient(elink).update_record(
+        7, RecordUpdate(description="X"), state="submit", edit_reason="pub-1"
+    )
+
+    (_id, ops, _state) = elink.patch_calls[0]
     assert {"op": "add", "path": "/edit_reason", "value": "pub-1"} in ops
+    assert elink.revision_fetches == [1]
 
 
-def test_update_record_fields_no_edit_reason_has_no_edit_reason_op():
-    # Without edit_reason: unchanged behavior -- no idempotency, no edit_reason op.
+def test_without_edit_reason_patches_changes_and_sends_no_reason():
     elink = _FakeElink(statuses=["R"])
-    osti = OstiClient(elink)
 
-    osti.update_record_fields(7, {"description": "NEW"})
+    OstiClient(elink).update_record(7, RecordUpdate(description="NEW"), state="submit")
 
-    (_osti_id, ops, _state) = elink.patch_calls[0]
+    (_id, ops, _state) = elink.patch_calls[0]
     assert ops == [{"op": "add", "path": "/description", "value": "NEW"}]
 
 
+def test_without_edit_reason_skips_when_values_already_held():
+    record = _real_record(description="X")
+    elink = _FakeElink(single_record=record)
+
+    OstiClient(elink).update_record(7, RecordUpdate(description="X"), state="submit")
+
+    assert elink.patch_calls == []  # nothing to change; no duplicate revision
+
+
+def test_skip_returns_record_response_for_plain_record():
+    record = Record(
+        product_type="DA", title="T", workflow_status="R", edit_reason="pub-1"
+    )
+    elink = _FakeElink(single_record=record)
+
+    result = OstiClient(elink).update_record(
+        7, RecordUpdate(title="T"), state="submit", edit_reason="pub-1"
+    )
+
+    assert isinstance(result, RecordResponse)
+    assert result.edit_reason == "pub-1"
+
+
 @pytest.mark.parametrize("transient", ["SR", "SO"])
-def test_update_record_fields_mid_release_rejected_even_with_edit_reason(transient):
+def test_mid_release_rejected_even_with_edit_reason(transient):
     # The mid-release guard runs before the idempotency check.
     record = _real_record(
         edit_reason="pub-1", workflow_status=transient, description="X"
     )
     elink = _FakeElink(single_record=record)
-    osti = OstiClient(elink)
 
     with pytest.raises(RuntimeError):
-        osti.update_record_fields(7, {"description": "X"}, edit_reason="pub-1")
+        OstiClient(elink).update_record(
+            7, RecordUpdate(description="X"), state="submit", edit_reason="pub-1"
+        )
     assert elink.patch_calls == []
-
-
-def test_update_state_submits_from_settled_state():
-    elink = _FakeElink(statuses=["R"])
-    osti = OstiClient(elink)
-
-    osti.update_state(42, "submit")
-
-    assert elink.update_calls == [(42, "submit")]
-
-
-@pytest.mark.parametrize("transient", ["SR", "SO"])
-def test_update_state_rejected_mid_release(transient):
-    elink = _FakeElink(statuses=[transient])
-    osti = OstiClient(elink)
-
-    with pytest.raises(RuntimeError):
-        osti.update_state(42, "submit")
-    assert elink.update_calls == []
 
 
 # --- constructors + target property (offline: build client, make no request) -------
@@ -458,3 +636,29 @@ def test_target_property_delegates_to_elink():
     # The property is a thin pass-through to the wrapped client's target.
     elink = SimpleNamespace(target="https://example.test/elink2api/")
     assert OstiClient(elink).target == "https://example.test/elink2api/"
+
+
+def test_skip_tolerates_elink_rewritten_orcid_and_ror():
+    # E-Link stores ORCIDs without hyphens and ROR ids bare; a retry must still look applied.
+    stored = _real_record(
+        edit_reason="pub-1",
+        persons=[Person(type="AUTHOR", last_name="Doe", orcid="0000000218250097")],
+        organizations=[Organization(type="RESEARCHING", ror_id="02jbv0t02")],
+    )
+    elink = _FakeElink(single_record=stored)
+
+    OstiClient(elink).update_record(
+        7,
+        RecordUpdate(
+            persons=[
+                Person(type="AUTHOR", last_name="Doe", orcid="0000-0002-1825-0097")
+            ],
+            organizations=[
+                Organization(type="RESEARCHING", ror_id="https://ror.org/02jbv0t02")
+            ],
+        ),
+        state="submit",
+        edit_reason="pub-1",
+    )
+
+    assert elink.patch_calls == []

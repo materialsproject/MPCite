@@ -108,16 +108,30 @@ Release is asynchronous. `release_status(osti_id)` checks once, without waiting,
 
 ### Update a DOI
 
-Re-submitting a released record creates a new revision. `precheck` refuses to patch a record mid-release (`SR`/`SO`). Passing `edit_reason` (your pipeline's publish id) records it on the revision and makes retries idempotent: if the record already carries that `edit_reason` and already holds the new values, the PATCH is skipped — so a re-run never stacks a duplicate revision.
+`update_record` is the one way to revise a record. It sends a single JSON Patch, so one call makes at most one revision:
+
+- `changes=RecordUpdate(...)` sets fields. Only the fields you set are sent, and a list field you set **replaces** the whole list.
+- `append=RecordAppend(...)` adds items to the end of list fields. Items the record already holds are skipped. The server does the append (`/field/-`), so items another writer added in the meantime are kept. `append_to_record(...)` is shorthand.
+- `state` is **required**: `"submit"` sends the revision on for release (a revision of a released record needs it to go live), `"save"` keeps a draft. `"save"` is refused on a released record. With no changes, the call only moves the record to `state`.
+- The record is fetched first, and the update is refused while it is mid-release (`SR`/`SO`).
+
+Unknown field names in `RecordUpdate`/`RecordAppend` raise a validation error.
+
+**Retries never stack duplicate revisions.** If the record already holds every value and appended item, the PATCH is skipped. With `edit_reason` (your pipeline's publish id) it is skipped only once some revision carries that `edit_reason`. The current revision is checked first, and older ones are fetched newest-first only when needed. Otherwise a revision tagged with it is made, so every publish shows up in OSTI's history. E-Link rewrites ORCIDs (no hyphens) and ROR ids (bare) on write, and the comparison allows for that.
 
 ```python
-record = client.query_records(site_unique_id="mp-149").data[0]
-client.update_record_fields(
-    record.osti_id,
-    {"description": "Updated description"},
+from mp_cite import RecordAppend, RecordUpdate, RelatedIdentifier
+
+client.update_record(
+    osti_id,
+    RecordUpdate(description="Updated description"),
+    append=RecordAppend(
+        related_identifiers=[
+            RelatedIdentifier(type="DOI", relation="IsSupplementTo", value="10.1234/paper")
+        ]
+    ),
     state="submit",
-    precheck=True,
-    edit_reason="publish-2024-06-01",  # optional; recorded + drives idempotent retry
+    edit_reason="publish-2024-06-01",
 )
 ```
 
@@ -127,7 +141,6 @@ client.update_record_fields(
 |---|---|
 | `get_record(osti_id)` | Fetch one record |
 | `query_records(**params)` | Search E-Link (paginated iterable) |
-| `update_state(osti_id, state)` | Flip `save`/`submit` without changing fields |
 | `delete_record(osti_id, reason)` | Delete (reason required) |
 | `.elink` | Escape hatch to the raw `elinkapi.Elink` client |
 

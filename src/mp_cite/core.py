@@ -7,7 +7,7 @@ from urllib.parse import quote
 import requests
 from elinkapi.exceptions import ConflictException
 from elinkapi.record import RecordResponse, WorkflowStatus
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, validate_call
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -19,6 +19,8 @@ from mp_cite.errors import (
 )
 from mp_cite.models import (
     OrganizationAuthority,
+    RecordAppend,
+    RecordUpdate,
     validate_site_unique_id,
 )
 from mp_cite.settings import get_elink_client
@@ -74,6 +76,53 @@ def _authority_session() -> requests.Session:
 
 
 _AUTHORITY_SESSION = _authority_session()
+
+
+def _canonical_orcid(value: Any) -> Any:
+    """ORCID iD as E-Link stores it: no ``https://orcid.org/`` prefix and no hyphens."""
+    if not isinstance(value, str):
+        return value
+    return value.strip().removeprefix("https://orcid.org/").replace("-", "").upper()
+
+
+def _canonical_ror(value: Any) -> Any:
+    """ROR id as E-Link stores it: the bare id, without ``https://ror.org/``."""
+    if not isinstance(value, str):
+        return value
+    return value.strip().removeprefix("https://ror.org/")
+
+
+# E-Link rewrites these values on write (observed in the review environment), so they are
+# compared in canonical form; otherwise a retried revision would never look applied.
+_CANONICAL: dict[str, Any] = {"orcid": _canonical_orcid, "ror_id": _canonical_ror}
+
+
+def _matches(current: Any, desired: Any) -> bool:
+    """Whether ``current`` (as stored by E-Link) already holds ``desired``.
+
+    Both are JSON-compatible values. Dicts match when every key of ``desired`` matches in
+    ``current`` (keys E-Link fills in that the caller did not set are ignored); lists match
+    item by item and must have the same length; anything else compares by equality. Values
+    E-Link rewrites on write (``orcid``, ``ror_id``) are compared in canonical form.
+    """
+    if isinstance(desired, dict):
+        if not isinstance(current, dict):
+            return False
+        for key, value in desired.items():
+            canonical = _CANONICAL.get(key)
+            if canonical is not None:
+                if canonical(current.get(key)) != canonical(value):
+                    return False
+            elif not _matches(current.get(key), value):
+                return False
+        return True
+    if isinstance(desired, list):
+        return (
+            isinstance(current, list)
+            and len(current) == len(desired)
+            and all(_matches(c, d) for c, d in zip(current, desired))
+        )
+    return current == desired
 
 
 def _as_response(record: Record) -> RecordResponse:
@@ -256,9 +305,8 @@ class OstiClient:
     def _raise_if_transient(self, osti_id: OstiID, status: str) -> None:
         """Reject an update when the record is mid-release.
 
-        The pre-check shared by `update_record_fields` and `update_state`.
-        A record may be revised from any settled state (draft, released, or a failed
-        state), but not while OSTI is actively releasing it.
+        The pre-check `update_record` runs on every call. A record may be revised from any
+        settled state, but not while OSTI is actively releasing it.
 
         Args:
             osti_id: OSTI ID of the record, for the error message.
@@ -273,111 +321,173 @@ class OstiClient:
                 "wait for it to settle (e.g. with wait_for_release) before revising."
             )
 
-    def update_record_fields(
+    @validate_call
+    def update_record(
         self,
         osti_id: OstiID,
-        new_values: dict[str, Any],
+        changes: RecordUpdate | None = None,
         *,
-        state: Literal["save", "submit"] = "save",
+        append: RecordAppend | None = None,
+        state: Literal["save", "submit"],
         edit_reason: str | None = None,
     ) -> RecordResponse:
-        """Partially update an existing record, identified by its OSTI ID.
-
-        With ``state="save"`` the revision is left as a draft; with ``state="submit"``
-        it is sent on for release (required to make a revision of a released record go
-        live again).
+        """Revise an existing record: set fields, append to lists, and/or change its state.
 
         Args:
-            osti_id: OSTI ID of the record that ought to be updated.
-            new_values: Mapping of E-Link record field names to their new
-                (JSON-serializable) values. Only these fields are changed.
-            state: Workflow state for the resulting revision — ``"save"`` (the default)
-                to draft it, or ``"submit"`` to send it on for release.
-            edit_reason: Optional revision reason (the pipeline's publish id). When set, it is
-                recorded on the revision and drives the idempotent-skip described above.
+            osti_id: OSTI ID of the record to revise.
+            changes: Fields to set. A list field set here replaces the whole list.
+            append: Items to add to the end of list fields.
+            state: ``"submit"`` or ``"save"``; keyword-only and required.
+            edit_reason: Revision reason recorded on the revision, e.g. the pipeline's
+                publish id. Enables the idempotent skip described above.
 
         Returns:
-            The record response for the new revision, or the already-current record.
+            The record response for the new revision, or the current record when the
+            PATCH was skipped.
 
         Raises:
+            pydantic.ValidationError: If an argument is missing or does not match its
+                annotation, e.g. a ``state`` other than ``"save"``/``"submit"``. A
+                ``ValueError`` subclass, raised before any request is made.
+            ValueError: If ``state="save"`` is used on a released record, or a field is in
+                both ``changes`` and ``append``.
             RuntimeError: If the record is mid-release.
         """
-        # One fetch feeds both guards; only skip it when neither needs the record.
-        record = self.get_record(osti_id) if edit_reason is not None else None
-
-        if record is not None:
-            # TODO: remove when elinkapi is updated
-            if record.workflow_status is None:
-                raise ValueError("Record must have `workflow_status` defined")
-            self._raise_if_transient(osti_id, record.workflow_status)
-
-        if (
-            edit_reason is not None
-            and record is not None
-            and self._revision_already_applied(record, new_values, edit_reason)
-        ):
-            return RecordResponse(**record.model_dump())
-
-        patch_operations = [
-            {"op": "add", "path": f"/{field}", "value": value}
-            for field, value in new_values.items()
-        ]
-        if edit_reason is not None:
-            patch_operations.append(
-                {"op": "add", "path": "/edit_reason", "value": edit_reason}
+        to_set = changes.model_dump(mode="json", exclude_unset=True) if changes else {}
+        to_append = (
+            {
+                k: v
+                for k, v in append.model_dump(mode="json", exclude_none=True).items()
+                if v
+            }
+            if append
+            else {}
+        )
+        overlap = set(to_set) & set(to_append)
+        if overlap:
+            raise ValueError(
+                f"Fields {sorted(overlap)} are in both `changes` and `append`; set a "
+                "field or append to it, not both."
             )
 
-        return self.elink.patch_json(osti_id, patch_operations, state=state)
-
-    @staticmethod
-    def _revision_already_applied(
-        record: Record, new_values: dict[str, Any], edit_reason: str
-    ) -> bool:
-        """Whether ``record`` already reflects this revision (for the idempotent skip).
-
-        True iff the record's current ``edit_reason`` equals ``edit_reason`` *and* every field
-        in ``new_values`` already holds the desired value. The ``edit_reason`` clause makes sure
-        it was *this* revision that set the values, not a coincidental match.
-
-        Args:
-            record: The record as currently held by E-Link.
-            new_values: The field/value mapping the caller intends to write.
-            edit_reason: The revision reason (publish id) expected on an already-applied revision.
-
-        Returns:
-            Whether the PATCH can be safely skipped.
-        """
-        if getattr(record, "edit_reason", None) != edit_reason:
-            return False
-        dumped = record.model_dump(mode="json")
-        return all(dumped.get(field) == value for field, value in new_values.items())
-
-    def update_state(
-        self, osti_id: OstiID, new_state: Literal["save", "submit"]
-    ) -> RecordResponse:
-        """Update the state of a record to either ``"save"`` or ``"submit"``.
-
-        Re-``submit`` of a released record produces a new revision, like
-        `update_record_fields`. The same mid-release pre-check applies: the record
-        it fetches is rejected when caught in a transient release state (``SR``/``SO``).
-
-        Args:
-            osti_id: OSTI ID of the record whose state should be updated.
-            new_state: The new state, one of the two valid values ``"save"`` or
-                ``"submit"``.
-
-        Returns:
-            The record response after updating the state.
-
-        Raises:
-            RuntimeError: If the record is mid-release when fetched.
-        """
         record = self.get_record(osti_id)
+
         # TODO: remove when elinkapi is updated
         if record.workflow_status is None:
             raise ValueError("Record must have `workflow_status` defined")
         self._raise_if_transient(osti_id, record.workflow_status)
-        return self.elink.update_record(osti_id, record, new_state)
+        if state == "save" and record.workflow_status == WorkflowStatus.Released.value:
+            raise ValueError(
+                f"Record {osti_id} is released; a 'save' revision of a released record is "
+                "unsafe (ProgramBook A7). Use state='submit'."
+            )
+
+        current = record.model_dump(mode="json", include={*to_set, *to_append})
+
+        # Drop appended items the record already holds.
+        new_items: dict[str, list[Any]] = {}
+        for field, items in to_append.items():
+            held = current[field] or []
+            fresh = [
+                item
+                for item in items
+                if not any(_matches(existing, item) for existing in held)
+            ]
+            if fresh:
+                new_items[field] = fresh
+
+        content_requested = bool(to_set or to_append)
+        content_applied = not new_items and all(
+            _matches(current[field], value) for field, value in to_set.items()
+        )
+        if content_applied and (content_requested or edit_reason is not None):
+            if edit_reason is None or self._has_edit_reason(
+                osti_id, record, edit_reason
+            ):
+                return _as_response(record)
+
+        operations: list[dict[str, Any]] = [
+            {"op": "add", "path": f"/{field}", "value": value}
+            for field, value in to_set.items()
+        ]
+        for field, items in new_items.items():
+            if current[field]:
+                # RFC 6902 append-to-end: the server appends, so items another writer
+                # added since our fetch are kept.
+                operations.extend(
+                    {"op": "add", "path": f"/{field}/-", "value": item}
+                    for item in items
+                )
+            else:
+                # ``/-`` needs an existing array; create it.
+                operations.append({"op": "add", "path": f"/{field}", "value": items})
+        if edit_reason is not None:
+            operations.append(
+                {"op": "add", "path": "/edit_reason", "value": edit_reason}
+            )
+
+        return self.elink.patch_json(osti_id, operations, state=state)
+
+    def append_to_record(
+        self,
+        osti_id: OstiID,
+        append: RecordAppend,
+        *,
+        state: Literal["save", "submit"],
+        edit_reason: str | None = None,
+    ) -> RecordResponse:
+        """Add items to the end of a record's lists; shorthand for `update_record`.
+
+        Example, adding the ``IsDescribedBy`` relation in a publish run::
+
+            client.append_to_record(
+                osti_id,
+                RecordAppend(related_identifiers=[RelatedIdentifier(
+                    type="URL", relation="IsDescribedBy", value=isaac_url)]),
+                state="submit",
+                edit_reason=publish_id,
+            )
+
+        Args:
+            osti_id: OSTI ID of the record to revise.
+            append: Items to add. Items the record already holds are skipped.
+            state: ``"submit"`` or ``"save"``; keyword-only and required.
+            edit_reason: Revision reason, as in `update_record`.
+
+        Returns:
+            As `update_record`.
+        """
+        return self.update_record(
+            osti_id, append=append, state=state, edit_reason=edit_reason
+        )
+
+    def _has_edit_reason(
+        self, osti_id: OstiID, record: Record, edit_reason: str
+    ) -> bool:
+        """Whether the current revision or an earlier one carries ``edit_reason``.
+
+        Args:
+            osti_id: OSTI ID of the record.
+            record: The record as currently held by E-Link.
+            edit_reason: The revision reason to look for.
+
+        Returns:
+            Whether any revision carries ``edit_reason``.
+        """
+        if getattr(record, "edit_reason", None) == edit_reason:
+            return True
+        current_revision = getattr(record, "revision", None)
+        numbers = sorted(
+            {rev.revision for rev in self.elink.get_all_revisions(osti_id)},
+            reverse=True,
+        )
+        for number in numbers:
+            if number == current_revision:
+                continue  # already checked above
+            past = self.elink.get_revision_by_number(osti_id, number)
+            if getattr(past, "edit_reason", None) == edit_reason:
+                return True
+        return False
 
     def release_status(self, osti_id: OstiID) -> RecordResponse:
         """Check once whether a record is released, without waiting.

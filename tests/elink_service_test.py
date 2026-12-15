@@ -11,6 +11,8 @@ from mp_cite import (
     MinimumDARecord,
     Organization,
     Person,
+    RecordAppend,
+    RecordUpdate,
     RelatedIdentifier,
     contribs_site_id,
 )
@@ -112,8 +114,8 @@ def test_sponsor_cn_doe_survives_fetch_and_update(osti_review_client):
         fetched = osti_review_client.get_record(osti_id)
         assert "AC02-05CH11231" in _sponsor_cn_doe_values(fetched)
 
-        osti_review_client.update_record_fields(
-            osti_id, {"description": "mp_cite probe update"}, state="save"
+        osti_review_client.update_record(
+            osti_id, RecordUpdate(description="mp_cite probe update"), state="save"
         )
         refetched = osti_review_client.get_record(osti_id)
         assert "AC02-05CH11231" in _sponsor_cn_doe_values(refetched)
@@ -171,7 +173,7 @@ def test_contribs_record_roundtrip(osti_review_client):
         assert fetched.osti_id == osti_id
         assert fetched.title == request.title
 
-        resaved = osti_review_client.update_state(osti_id, "save")
+        resaved = osti_review_client.update_record(osti_id, state="save")
         assert isinstance(resaved, RecordResponse)
     finally:
         # delete_record raises on failure; a plain return means the record is gone.
@@ -186,7 +188,7 @@ def test_revise_released_record(osti_review_client):
     """Resolve D1 O-14: confirm OSTI accepts a revision of an already-released record.
 
     Submits a contributed record, waits for release (workflow_status 'R'), then revises
-    it via update_record_fields (state="submit", which produces a new revision). Opt-in
+    it via update_record (state="submit", which produces a new revision). Opt-in
     through ELINK_RUN_RELEASE_TESTS because the release step can take minutes in the
     review environment.
     """
@@ -201,9 +203,9 @@ def test_revise_released_record(osti_review_client):
         osti_review_client.wait_for_release(osti_id, timeout=600.0, interval=20.0)
 
         # The revision of a released record: same update path, new revision.
-        revised = osti_review_client.update_record_fields(
+        revised = osti_review_client.update_record(
             osti_id,
-            {"title": "mp_cite integration test — revised title"},
+            RecordUpdate(title="mp_cite integration test — revised title"),
             state="submit",
         )
         assert isinstance(revised, RecordResponse)
@@ -222,7 +224,7 @@ def test_revise_released_record(osti_review_client):
     reason="submits a record to OSTI; set ELINK_RUN_RELEASE_TESTS=1 to run",
 )
 def test_patch_can_change_state_only(osti_review_client):
-    """Precondition for making update_state PATCH-based.
+    """Confirms a state-only ``update_record`` (an empty PATCH) works.
 
     Verifies that a *content-free* PATCH changes only the workflow state: the state is a
     URL path segment on the patch endpoint (`/records/{id}/{state}`), so an empty
@@ -255,6 +257,52 @@ def test_patch_can_change_state_only(osti_review_client):
             osti_review_client.delete_record(osti_id, reason="mp_cite test cleanup")
         except Exception:
             pass
+
+
+def test_patch_append_dash_path(osti_review_client):
+    """Probe: does E-Link honour RFC 6902's ``/-`` append-to-end path in a PATCH?
+
+    ``OstiClient.update_record`` appends list items with ``{"op": "add", "path":
+    "/<field>/-"}`` so the server appends (no fetch/replace race). This saves a draft
+    holding one keyword and one related identifier, appends a second of each via ``/-``,
+    and checks both survive. Draft-only (``state="save"``), deleted afterwards.
+    """
+    request = _submittable_contribs_request(
+        title="mp_cite integration test — append via /-",
+        keywords=["mp_cite_kw_a"],
+        related_identifiers=[
+            RelatedIdentifier(
+                type="DOI", relation="IsSupplementTo", value="10.17188/1000001"
+            )
+        ],
+    )
+    created = osti_review_client.submit_new_record(request, state="save")
+    osti_id = created.osti_id
+    try:
+        osti_review_client.elink.patch_json(
+            osti_id,
+            [
+                {"op": "add", "path": "/keywords/-", "value": "mp_cite_kw_b"},
+                {
+                    "op": "add",
+                    "path": "/related_identifiers/-",
+                    "value": {
+                        "type": "DOI",
+                        "relation": "IsSupplementTo",
+                        "value": "10.17188/1000002",
+                    },
+                },
+            ],
+            state="save",
+        )
+        fetched = osti_review_client.get_record(osti_id)
+        assert fetched.keywords == ["mp_cite_kw_a", "mp_cite_kw_b"]
+        assert [r.value for r in fetched.related_identifiers] == [
+            "10.17188/1000001",
+            "10.17188/1000002",
+        ]
+    finally:
+        osti_review_client.delete_record(osti_id, reason="mp_cite test cleanup")
 
 
 def test_resolve_sponsor_organization_live(osti_review_client):
@@ -328,4 +376,69 @@ def test_for_project_record_roundtrip(osti_review_client):
         # E-Link stores the bare ROR id (it rewrites the URL form to this).
         assert [o.ror_id for o in researching] == ["02jbv0t02"]
     finally:
+        osti_review_client.delete_record(osti_id, reason="mp_cite test cleanup")
+
+
+def test_repeated_update_makes_no_second_patch(osti_review_client):
+    """A retried ``update_record`` with the same ``edit_reason`` sends no second PATCH.
+
+    This is the check against OSTI normalizing stored values (ProgramBook A4): if E-Link
+    stored any value differently from how it was sent, the pre-check would not see the
+    revision as applied and would PATCH again. Covers nested values (persons with
+    affiliations, related identifiers) and an append. Draft only; deleted afterwards.
+    """
+    project_id = f"mp_cite_test_{uuid.uuid4().hex[:12]}"
+    created = osti_review_client.submit_new_record(
+        _project_record(project_id), state="save"
+    )
+    osti_id = created.osti_id
+
+    patches = []
+    real_patch = osti_review_client.elink.patch_json
+
+    def counting_patch(*args, **kwargs):
+        patches.append(args)
+        return real_patch(*args, **kwargs)
+
+    osti_review_client.elink.patch_json = counting_patch
+    try:
+        changes = RecordUpdate(
+            description="Revised by the mp_cite idempotency test.",
+            persons=[
+                Person(
+                    type="AUTHOR",
+                    first_name="Test",
+                    last_name="Author",
+                    orcid="0000-0002-1825-0097",
+                    affiliations=[Affiliation(name="Test Research Institute")],
+                ),
+                _RELEASE,
+            ],
+        )
+        append = RecordAppend(
+            related_identifiers=[
+                RelatedIdentifier(
+                    type="URL",
+                    relation="IsDescribedBy",
+                    value="https://example.org/isaac/record/1",
+                )
+            ]
+        )
+        for _ in range(2):
+            osti_review_client.update_record(
+                osti_id,
+                changes,
+                append=append,
+                state="save",
+                edit_reason="mp_cite-test-publish-1",
+            )
+        assert len(patches) == 1, "the retry PATCHed again: OSTI normalized a value"
+
+        fetched = osti_review_client.get_record(osti_id)
+        assert [r.relation for r in fetched.related_identifiers] == [
+            "IsSupplementTo",
+            "IsDescribedBy",
+        ]
+    finally:
+        osti_review_client.elink.patch_json = real_patch
         osti_review_client.delete_record(osti_id, reason="mp_cite test cleanup")

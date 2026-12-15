@@ -9,6 +9,7 @@ from uuid import UUID
 from elinkapi import Identifier, Organization, Person, Record, RelatedIdentifier
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
     field_validator,
     model_validator,
@@ -452,6 +453,46 @@ class ContribsDoiRequest(Record):
         }
         fields.update(overrides)
         return cls(**fields)
+
+
+class RecordUpdate(BaseModel):
+    """Fields to set on an existing record in a revision (see `OstiClient.update_record`).
+
+    Only the fields you set are sent; unset fields are left as they are on the record. A
+    list field set here **replaces the whole list** (E-Link's PATCH replaces child arrays),
+    so pass the complete list -- or use `RecordAppend` to add items to it instead.
+    Unknown field names are rejected.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = None
+    description: str | None = None
+    site_url: str | None = None
+    keywords: list[str] | None = None
+    persons: list[Person] | None = None
+    organizations: list[Organization] | None = None
+    identifiers: list[Identifier] | None = None
+    related_identifiers: list[RelatedIdentifier] | None = None
+    subject_category_code: list[str] | None = None
+
+
+class RecordAppend(BaseModel):
+    """Items to add to the end of an existing record's lists in a revision.
+
+    Items the record already holds are skipped, so a retried append never adds an item
+    twice. The append is done by the server (JSON Patch ``/field/-``), so it cannot
+    overwrite items another writer added in the meantime. Unknown field names are rejected.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    keywords: list[str] | None = None
+    persons: list[Person] | None = None
+    organizations: list[Organization] | None = None
+    identifiers: list[Identifier] | None = None
+    related_identifiers: list[RelatedIdentifier] | None = None
+    subject_category_code: list[str] | None = None
 
 
 class OrganizationAuthority(BaseModel):
