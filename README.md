@@ -105,7 +105,7 @@ client.update_record_fields(
 
 ### Authority validation
 
-Read-only helpers that check a record's values against OSTI's authority/validation endpoints before you write it (no token required). They are not called automatically — a pipeline invokes them while assembling a record.
+Read-only helpers that check a record's values against OSTI's authority/validation endpoints before you write it (no token required). They are not called automatically — a pipeline invokes them while assembling a record. Requests retry on `408`/`5xx` like elinkapi's own.
 
 | Method | Does |
 |---|---|

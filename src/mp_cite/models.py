@@ -7,7 +7,11 @@ from typing import Literal
 from uuid import UUID
 
 from elinkapi import Identifier, Organization, Person, Record
-from pydantic import Field, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    field_validator,
+)
 
 CORE_SUBMISSION_PREFIX = "core-sub:"
 CONTRIBS_PREFIX = "contribs:"
@@ -299,3 +303,10 @@ class ContribsDoiRequest(Record):
         if value is None:
             return value
         return validate_site_unique_id(value, allowed={"contribs"})
+
+
+class OrganizationAuthority(BaseModel):
+    """One entry of an E-Link organization authority list (``/authority/*organizations``)."""
+
+    code: str
+    name: str

@@ -135,13 +135,20 @@ def test_validate_contract_number_rejects_nondoe_award(osti_review_client):
 def test_resolve_research_organization_live(osti_review_client):
     """LBNL resolves against the research-org authority (ARCH-69 RESEARCHING org).
 
-    Confirms the authority response shape `_extract_authority_names` assumes. If the endpoint
-    uses a different shape or requires a filter parameter, this raises and reveals it.
+    Confirms the documented ``[{code, name}]`` response shape; a different shape raises.
     """
     name = "Lawrence Berkeley National Laboratory"
     resolved = osti_review_client.resolve_research_organization(name)
     # The authority's canonical name is fuller (e.g. "... (LBNL), Berkeley, CA (United States)").
     assert resolved.casefold().startswith(name.casefold())
+
+
+def test_resolve_sponsor_organization_live(osti_review_client):
+    """The MP core sponsor resolves against the sponsor-org authority."""
+    resolved = osti_review_client.resolve_sponsor_organization(
+        "USDOE Office of Science (SC), Basic Energy Sciences (BES)"
+    )
+    assert resolved.casefold().startswith("usdoe office of science (sc)")
 
 
 def test_contribs_record_roundtrip(osti_review_client):

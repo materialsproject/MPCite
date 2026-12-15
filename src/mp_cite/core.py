@@ -7,8 +7,14 @@ from urllib.parse import quote
 import requests
 from elinkapi.exceptions import ConflictException
 from elinkapi.record import WorkflowStatus
+from pydantic import TypeAdapter
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
-from mp_cite.models import validate_site_unique_id
+from mp_cite.models import (
+    OrganizationAuthority,
+    validate_site_unique_id,
+)
 from mp_cite.settings import get_elink_client
 
 if TYPE_CHECKING:
@@ -30,30 +36,23 @@ _TRANSIENT_STATUSES: frozenset[str] = frozenset(
 )
 
 
-def _extract_authority_names(payload: Any) -> list[str]:
-    """Collect candidate organization names from an E-Link authority response.
+_AUTHORITY_LIST = TypeAdapter(list[OrganizationAuthority])
 
-    Args:
-        payload: The parsed JSON.
 
-    Returns:
-        The candidate names, de-duplicated, in first-seen order.
-    """
-    names: list[str] = []
+def _authority_session() -> requests.Session:
+    """A session for the read-only authority endpoints, retrying like elinkapi's own."""
+    session = requests.Session()
+    adapter = HTTPAdapter(
+        max_retries=Retry(
+            total=5, backoff_factor=1, status_forcelist=[408, 500, 502, 503, 504]
+        )
+    )
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if isinstance(value, str) and "name" in key.lower():
-                    names.append(value)
-                else:
-                    walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
 
-    walk(payload)
-    return list(dict.fromkeys(names))
+_AUTHORITY_SESSION = _authority_session()
 
 
 class OstiClient:
@@ -421,7 +420,7 @@ class OstiClient:
             authority endpoints each have their own shape).
         """
         url = f"{self.target.rstrip('/')}/{path}"
-        return requests.get(url, timeout=timeout)
+        return _AUTHORITY_SESSION.get(url, timeout=timeout)
 
     def validate_contract_number(self, value: str) -> str:
         """Validate a DOE contract/award number against E-Link and return its canonical form.
@@ -499,16 +498,6 @@ class OstiClient:
     def _resolve_organization(self, path: str, name: str, kind: str) -> str:
         """Resolve an organization ``name`` against an E-Link authority list endpoint.
 
-        The endpoint returns a flat list of authoritative organizations; the canonical name is
-        often fuller than what a caller supplies (e.g. ``"Lawrence Berkeley National
-        Laboratory"`` resolves to ``"Lawrence Berkeley National Laboratory (LBNL), Berkeley, CA
-        (United States)"``). Matching is tried in order of decreasing strictness and must be
-        unambiguous:
-
-        1. exact (case-insensitive) match on the full name;
-        2. a unique case-insensitive prefix match;
-        3. a unique case-insensitive substring match.
-
         Args:
             path: Authority endpoint path under the API base.
             name: The organization name to resolve.
@@ -522,7 +511,9 @@ class OstiClient:
         """
         response = self._authority_get(path)
         response.raise_for_status()
-        candidates = _extract_authority_names(response.json())
+        candidates = [
+            org.name for org in _AUTHORITY_LIST.validate_python(response.json())
+        ]
         wanted = name.strip().casefold()
 
         exact = [c for c in candidates if c.strip().casefold() == wanted]
