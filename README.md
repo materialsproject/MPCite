@@ -26,7 +26,7 @@ Build a client with `OstiClient.for_review()` or `OstiClient.for_production()`.
 
 Both are `elinkapi.Record` subclasses with MP defaults baked in.
 
-- **`MinimumDARecord`** - Core DOI. Only `title` is required; LBNL-MP org, DOE sponsor, Persson author, and the core landing page are defaulted.
+- **`MinimumDARecord`**: core DOI. `title` is required. The LBNL-MP org, DOE sponsor and Persson author are defaulted. `site_url` defaults to the material's own page (`…/materials/mp-149`) when `site_unique_id` is a bare material id; otherwise pass it.
 - **`ContribsDoiRequest`** - MPContribs DOI. Caller supplies authors, funders, landing page, and description.
 
 ### `site_unique_id`

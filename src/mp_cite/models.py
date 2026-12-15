@@ -3,7 +3,7 @@ import hashlib
 import re
 from collections.abc import Iterable
 from datetime import date
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from elinkapi import Identifier, Organization, Person, Record
@@ -11,6 +11,7 @@ from pydantic import (
     BaseModel,
     Field,
     field_validator,
+    model_validator,
 )
 
 CORE_SUBMISSION_PREFIX = "core-sub:"
@@ -219,13 +220,18 @@ MP_SPONSOR_IDENTIFIERS = [
 accompanying non-DOE contract number)."""
 
 
+MATERIALS_URL = "https://next-gen.materialsproject.org/materials"
+"""Base of the per-material landing pages; a material DOI resolves to ``{MATERIALS_URL}/{id}``."""
+
+
 class MinimumDARecord(Record):
     """Submission template for a core, MP-funded dataset (DA) DOI.
 
     Supplies the Materials Project defaults required for submission (the LBNL-MP
-    researching and DOE sponsor organizations, the Persson author, site ownership, and
-    the core landing page), leaving only ``title`` to be provided by the caller. Field
-    defaults are documented on their respective :class:`~pydantic.Field` definitions.
+    researching and DOE sponsor organizations, the Persson author and site ownership),
+    leaving ``title`` to the caller. ``site_url`` defaults to the material's own landing page
+    when ``site_unique_id`` is a bare material id (e.g. ``mp-149`` ->
+    ``https://next-gen.materialsproject.org/materials/mp-149``); otherwise it must be given.
     """
 
     product_type: str = Field(default="DA")
@@ -246,7 +252,19 @@ class MinimumDARecord(Record):
     site_ownership_code: str = Field(default="LBNL-MP")
     access_limitations: list[str] = Field(default_factory=lambda: ["UNL"])
     publication_date: date = Field(default_factory=date.today)
-    site_url: str = Field(default="https://next-gen.materialsproject.org/materials")
+    site_url: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_site_url(cls, data: Any) -> Any:
+        """Fill ``site_url`` with the material landing page when it can be derived."""
+        if isinstance(data, dict) and data.get("site_url") is None:
+            site_unique_id = data.get("site_unique_id")
+            if isinstance(site_unique_id, str) and MATERIAL_ID_PATTERN.match(
+                site_unique_id
+            ):
+                data = {**data, "site_url": f"{MATERIALS_URL}/{site_unique_id}"}
+        return data
 
     @field_validator("site_unique_id")
     @classmethod

@@ -15,10 +15,14 @@ from mp_cite import (
     core_submission_site_id,
 )
 
+_SITE_URL = "https://next-gen.materialsproject.org/materials"
+
 
 def test_minimum_da_record_defaults():
-    record = MinimumDARecord(title="Core Materials Data")
+    record = MinimumDARecord(title="Core Materials Data", site_unique_id="mp-149")
     dumped = record.model_dump()
+
+    assert dumped["site_url"] == f"{_SITE_URL}/mp-149"
 
     assert dumped["product_type"] == "DA"
     assert dumped["access_limitations"] == ["UNL"]
@@ -164,7 +168,9 @@ def _contribs(**overrides):
 
 @pytest.mark.parametrize("site_unique_id", [core_submission_site_id(_UUID), "mp-1234"])
 def test_minimum_da_record_accepts_core_namespaces(site_unique_id):
-    record = MinimumDARecord(title="Core Data", site_unique_id=site_unique_id)
+    record = MinimumDARecord(
+        title="Core Data", site_unique_id=site_unique_id, site_url=_SITE_URL
+    )
     assert record.site_unique_id == site_unique_id
 
 
@@ -173,6 +179,7 @@ def test_minimum_da_record_rejects_contribs_namespace():
         MinimumDARecord(
             title="Core Data",
             site_unique_id=contribs_site_id("some_project"),
+            site_url=_SITE_URL,
         )
 
 
@@ -199,7 +206,7 @@ def test_contribs_request_rejects_non_contribs_namespace(bad):
 
 
 def test_minimum_da_record_allows_unset_site_unique_id():
-    record = MinimumDARecord(title="Core Data", site_unique_id=None)
+    record = MinimumDARecord(title="Core Data", site_unique_id=None, site_url=_SITE_URL)
     assert record.site_unique_id is None
 
 
@@ -226,10 +233,31 @@ _MALICIOUS_IDS = [
 @pytest.mark.parametrize("bad", _MALICIOUS_IDS)
 def test_minimum_da_record_rejects_malicious_site_unique_id(bad):
     with pytest.raises(ValidationError):
-        MinimumDARecord(title="Core Data", site_unique_id=bad)
+        MinimumDARecord(title="Core Data", site_unique_id=bad, site_url=_SITE_URL)
 
 
 @pytest.mark.parametrize("bad", _MALICIOUS_IDS)
 def test_contribs_request_rejects_malicious_site_unique_id(bad):
     with pytest.raises(ValidationError):
         _contribs(site_unique_id=bad)
+
+
+# --- MinimumDARecord site_url -------------------------------------------------------
+
+
+def test_minimum_da_record_site_url_follows_material_id():
+    record = MinimumDARecord(title="Core Data", site_unique_id="mvc-12")
+    assert record.site_url == f"{_SITE_URL}/mvc-12"
+
+
+def test_minimum_da_record_explicit_site_url_wins():
+    record = MinimumDARecord(
+        title="Core Data", site_unique_id="mp-149", site_url="https://example.org/x"
+    )
+    assert record.site_url == "https://example.org/x"
+
+
+@pytest.mark.parametrize("site_unique_id", [None, core_submission_site_id(_UUID)])
+def test_minimum_da_record_requires_site_url_when_not_derivable(site_unique_id):
+    with pytest.raises(ValidationError, match="site_url"):
+        MinimumDARecord(title="Core Data", site_unique_id=site_unique_id)

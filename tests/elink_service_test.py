@@ -92,7 +92,10 @@ def test_sponsor_cn_doe_survives_fetch_and_update(osti_review_client):
     pass is strong evidence, not a production guarantee. A failure reveals the workaround is
     still needed on this path.
     """
-    record = MinimumDARecord(title="mp_cite sponsor-identifier probe — delete me")
+    record = MinimumDARecord(
+        title="mp_cite sponsor-identifier probe — delete me",
+        site_url="https://next-gen.materialsproject.org/materials",
+    )
     created = osti_review_client.submit_new_record(record, state="save")
     osti_id = created.osti_id
     try:
