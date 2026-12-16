@@ -41,7 +41,6 @@ def _submittable_contribs_request(**overrides) -> ContribsDoiRequest:
 
     At ``state="submit"`` (but not ``state="save"``) OSTI requires a RESEARCHING
     organization and a DOE contract number on a SPONSOR organization. Per the contribs
-
     contract, each contributor supplies their *own* DOE award (distinct from the MP core
     contract); the award below stands in for a contributor-provided grant number.
 
@@ -153,7 +152,7 @@ def test_resolve_research_organization_live(osti_review_client):
     Confirms the documented ``[{code, name}]`` response shape; a different shape raises.
     """
     name = "Lawrence Berkeley National Laboratory"
-    resolved = osti_review_client.resolve_research_organization(name)
+    resolved = osti_review_client.resolve_organization(name, "research")
     # The authority's canonical name is fuller (e.g. "... (LBNL), Berkeley, CA (United States)").
     assert resolved.casefold().startswith(name.casefold())
 
@@ -162,7 +161,8 @@ def test_contribs_record_roundtrip(osti_review_client):
     """Save -> fetch -> re-save -> delete a contributed-dataset record in the review env.
 
     Uses state="save" (a draft) throughout so the test never actually releases a DOI.
-    Skipped automatically when ELINK_REVIEW_API_TOKEN is unset (see conftest fixture).
+    Skipped automatically when no ELINK_REVIEW_API_TOKEN is configured (see conftest
+    fixture).
     """
     request = _submittable_contribs_request()
 
@@ -307,8 +307,8 @@ def test_patch_append_dash_path(osti_review_client):
 
 def test_resolve_sponsor_organization_live(osti_review_client):
     """The MP core sponsor resolves against the sponsor-org authority."""
-    resolved = osti_review_client.resolve_sponsor_organization(
-        "USDOE Office of Science (SC), Basic Energy Sciences (BES)"
+    resolved = osti_review_client.resolve_organization(
+        "USDOE Office of Science (SC), Basic Energy Sciences (BES)", "sponsor"
     )
     assert resolved.casefold().startswith("usdoe office of science (sc)")
 

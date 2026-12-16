@@ -63,11 +63,19 @@ _AUTHORITY_LIST = TypeAdapter(list[OrganizationAuthority])
 
 
 def _authority_session() -> requests.Session:
-    """A session for the read-only authority endpoints, retrying like elinkapi's own."""
+    """A session for the read-only authority endpoints, with retries.
+
+    Retries the same statuses, as many times, as elinkapi's own session. Unlike elinkapi's,
+    it returns the last response once retries run out (``raise_on_status=False``) instead of
+    raising ``requests.exceptions.RetryError``, so callers see the real HTTP status.
+    """
     session = requests.Session()
     adapter = HTTPAdapter(
         max_retries=Retry(
-            total=5, backoff_factor=1, status_forcelist=[408, 500, 502, 503, 504]
+            total=5,
+            backoff_factor=1,
+            status_forcelist=[408, 500, 502, 503, 504],
+            raise_on_status=False,
         )
     )
     session.mount("https://", adapter)
@@ -565,14 +573,20 @@ class OstiClient:
     def _authority_get(self, path: str, *, timeout: float = 30.0) -> requests.Response:
         """GET a read-only E-Link authority/validation endpoint relative to ``self.target``.
 
+        Retries ``408``, ``500``, ``502``, ``503`` and ``504`` responses and connection
+        failures up to 5 times, with backoff.
+
         Args:
             path: Path under the E-Link API base (e.g. ``"validation/contract/<value>"``),
                 without a leading slash.
-            timeout: Per-request timeout in seconds.
+            timeout: Timeout in seconds for each attempt.
 
         Returns:
-            The raw :class:`requests.Response` (callers interpret the status/body, since the
-            authority endpoints each have their own shape).
+            The raw :class:`requests.Response`, including a retried status that persists after
+            the last retry.
+
+        Raises:
+            requests.ConnectionError: If E-Link stays unreachable after the last retry.
         """
         url = f"{self.target.rstrip('/')}/{path}"
         return _AUTHORITY_SESSION.get(url, timeout=timeout)
@@ -596,7 +610,9 @@ class OstiClient:
 
         Raises:
             ValueError: If E-Link does not recognize the number (HTTP ``400``).
-            requests.HTTPError: For other non-success responses.
+            requests.HTTPError: For other non-success responses, including a retried status
+                that persists after the last retry.
+            requests.ConnectionError: If E-Link stays unreachable after the last retry.
         """
         response = self._authority_get(f"validation/contract/{quote(value, safe='')}")
         if response.status_code == requests.codes.bad_request:
@@ -610,60 +626,39 @@ class OstiClient:
         canonical = value[3:] if value[:3].upper() == "DE-" else value
         return canonical
 
-    def resolve_sponsor_organization(self, name: str) -> str:
-        """Confirm a SPONSOR organization name against E-Link's sponsor authority.
+    def resolve_organization(
+        self, name: str, kind: Literal["sponsor", "research"]
+    ) -> str:
+        """Confirm an organization ``name`` against an E-Link authority list.
 
-        Calls ``GET /authority/sponsororganizations`` and matches ``name`` (case-insensitively)
-        against the authoritative names, returning the canonical spelling.
-
-        Args:
-            name: The sponsor organization name to resolve.
-
-        Returns:
-            The canonical organization name as E-Link spells it.
-
-        Raises:
-            ValueError: If no authoritative sponsor organization matches ``name``.
-            requests.HTTPError: For a non-success response.
-        """
-        return self._resolve_organization(
-            "authority/sponsororganizations", name, "sponsor"
-        )
-
-    def resolve_research_organization(self, name: str) -> str:
-        """Confirm a RESEARCHING organization name against E-Link's research authority.
-
-        Calls ``GET /authority/researchorganizations`` and matches ``name`` (case-insensitively)
-        against the authoritative names, returning the canonical spelling.
+        ``kind`` selects the authority: ``"sponsor"`` queries
+        ``GET /authority/sponsororganizations`` (a SPONSOR org) and ``"research"`` queries
+        ``GET /authority/researchorganizations`` (a RESEARCHING org). Matching ignores case
+        and surrounding whitespace, and tries three rules in order: an exact match, a name
+        that starts with ``name``, then a name that contains it. The first rule with any match
+        decides; if it matches more than one name, that is an error rather than a reason to try
+        the next rule.
 
         Args:
-            name: The research organization name to resolve.
-
-        Returns:
-            The canonical organization name as E-Link spells it.
-
-        Raises:
-            ValueError: If no authoritative research organization matches ``name``.
-            requests.HTTPError: For a non-success response.
-        """
-        return self._resolve_organization(
-            "authority/researchorganizations", name, "research"
-        )
-
-    def _resolve_organization(self, path: str, name: str, kind: str) -> str:
-        """Resolve an organization ``name`` against an E-Link authority list endpoint.
-
-        Args:
-            path: Authority endpoint path under the API base.
             name: The organization name to resolve.
-            kind: Human-readable organization kind for the error message.
+            kind: Which authority to resolve against.
 
         Returns:
-            The canonical authoritative name.
+            The canonical organization name as E-Link spells it.
 
         Raises:
-            ValueError: If nothing matches, or the match is ambiguous.
+            ValueError: If no authoritative organization matches ``name``, or more than one
+                does.
+            pydantic.ValidationError: If the response is not a list of ``{code, name}``
+                entries. A ``ValueError`` subclass.
+            requests.HTTPError: For a non-success response, including a retried status that
+                persists after the last retry.
+            requests.ConnectionError: If E-Link stays unreachable after the last retry.
         """
+        path = {
+            "sponsor": "authority/sponsororganizations",
+            "research": "authority/researchorganizations",
+        }[kind]
         response = self._authority_get(path)
         response.raise_for_status()
         candidates = [

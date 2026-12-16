@@ -1,17 +1,20 @@
-"""Offline tests for the OSTI authority-validation helpers (no network).
+"""Offline tests for the OSTI authority-validation helpers (no external network).
 
 The authority endpoints are read-only and need no token; here the authority session's `get`
-is faked so the
-helpers' logic (URL construction, DE- normalization, 400 handling, org-name matching) is
-exercised without hitting OSTI. The real response shapes are pinned by the opt-in review-env
-integration tests in `elink_service_test.py`.
+is faked so the helpers' logic (URL construction, DE- normalization, 400 handling, org-name
+matching) is exercised without hitting OSTI. The retry tests use the real session against a
+local HTTP server. The real response shapes are pinned by the opt-in review-env integration
+tests in `elink_service_test.py`.
 """
 
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 import pytest
 import requests
 from pydantic import ValidationError
+from urllib3.util.retry import Retry
 
 from mp_cite import OstiClient, core
 
@@ -87,7 +90,7 @@ def test_resolve_sponsor_organization_matches_case_insensitively(monkeypatch):
     capture = {}
     _patch_get(monkeypatch, _FakeResponse(json_data=body), capture)
 
-    result = _client().resolve_sponsor_organization("usdoe office of science (sc)")
+    result = _client().resolve_organization("usdoe office of science (sc)", "sponsor")
 
     assert result == canonical
     assert capture["url"].endswith("/authority/sponsororganizations")
@@ -99,7 +102,7 @@ def test_resolve_research_organization_matches(monkeypatch):
     capture = {}
     _patch_get(monkeypatch, _FakeResponse(json_data=body), capture)
 
-    assert _client().resolve_research_organization(canonical) == canonical
+    assert _client().resolve_organization(canonical, "research") == canonical
     assert capture["url"].endswith("/authority/researchorganizations")
 
 
@@ -111,8 +114,8 @@ def test_resolve_organization_resolves_short_name_to_canonical(monkeypatch):
         {"code": "LLNL", "name": "Lawrence Livermore National Laboratory (LLNL)"},
     ]
     _patch_get(monkeypatch, _FakeResponse(json_data=body), {})
-    result = _client().resolve_research_organization(
-        "Lawrence Berkeley National Laboratory"
+    result = _client().resolve_organization(
+        "Lawrence Berkeley National Laboratory", "research"
     )
     assert result == full
 
@@ -125,7 +128,7 @@ def test_resolve_organization_raises_on_duplicate_exact_match(monkeypatch):
     ]
     _patch_get(monkeypatch, _FakeResponse(json_data=body), {})
     with pytest.raises(ValueError):
-        _client().resolve_sponsor_organization("USDOE Office of Science (SC)")
+        _client().resolve_organization("USDOE Office of Science (SC)", "sponsor")
 
 
 def test_resolve_organization_raises_when_ambiguous(monkeypatch):
@@ -141,14 +144,14 @@ def test_resolve_organization_raises_when_ambiguous(monkeypatch):
     ]
     _patch_get(monkeypatch, _FakeResponse(json_data=body), {})
     with pytest.raises(ValueError):
-        _client().resolve_sponsor_organization("USDOE Office of Science")
+        _client().resolve_organization("USDOE Office of Science", "sponsor")
 
 
 def test_resolve_organization_raises_when_unmatched(monkeypatch):
     body = [{"code": "OTHER", "name": "Some Other Org"}]
     _patch_get(monkeypatch, _FakeResponse(json_data=body), {})
     with pytest.raises(ValueError):
-        _client().resolve_sponsor_organization("Nonexistent Org")
+        _client().resolve_organization("Nonexistent Org", "sponsor")
 
 
 # --- response parsing ------------------------------------------------------------
@@ -166,10 +169,62 @@ def test_resolve_organization_rejects_undocumented_shape(monkeypatch, payload):
     # being guessed at.
     _patch_get(monkeypatch, _FakeResponse(json_data=payload), {})
     with pytest.raises(ValidationError):
-        _client().resolve_sponsor_organization("A")
+        _client().resolve_organization("A", "sponsor")
 
 
 def test_authority_session_retries_like_elinkapi():
     retry = core._AUTHORITY_SESSION.get_adapter("https://x").max_retries
     assert retry.total == 5
     assert set(retry.status_forcelist) == {408, 500, 502, 503, 504}
+
+
+@pytest.fixture
+def failing_server(monkeypatch):
+    """A local server answering every GET with ``server.status``, counting requests."""
+    # Skip the backoff sleeps between retries.
+    monkeypatch.setattr(Retry, "sleep", lambda self, response=None: None)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.server.requests += 1
+            self.send_response(self.server.status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server.status = 503
+    server.requests = 0
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+@pytest.mark.parametrize("status", [408, 500, 502, 503, 504])
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda client: client.validate_contract_number("X"),
+        lambda client: client.resolve_organization("X", "sponsor"),
+        lambda client: client.resolve_organization("X", "research"),
+    ],
+    ids=["validate_contract_number", "resolve_organization[sponsor]", "resolve_organization[research]"],
+)
+def test_exhausted_retries_raise_http_error(failing_server, call, status):
+    # Not requests' RetryError, which hides the status and is not an HTTPError.
+    failing_server.status = status
+    client = OstiClient(
+        SimpleNamespace(target=f"http://127.0.0.1:{failing_server.server_port}/")
+    )
+
+    with pytest.raises(requests.HTTPError) as excinfo:
+        call(client)
+
+    assert excinfo.value.response.status_code == status
+    assert failing_server.requests == 6  # the first attempt plus 5 retries

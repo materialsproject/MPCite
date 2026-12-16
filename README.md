@@ -148,13 +148,12 @@ OSTI rejecting a record or revision surfaces as elinkapi's `BadRequestException`
 
 ### Authority validation
 
-Read-only helpers that check a record's values against OSTI's authority/validation endpoints before you write it (no token required). They are not called automatically — a pipeline invokes them while assembling a record. Requests retry on `408`/`5xx` like elinkapi's own.
+Read-only helpers that check a record's values against OSTI's authority/validation endpoints before you write it (no token required). They are not called automatically — a pipeline invokes them while assembling a record. Requests are retried up to 5 times on `408`, `500`, `502`, `503`, `504` and connection failures. If the error persists they raise `requests.HTTPError`, or `requests.ConnectionError` when OSTI can't be reached.
 
 | Method | Does |
 |---|---|
 | `validate_contract_number(value)` | Validate a DOE contract/award (`CN_DOE`) and return its canonical form. OSTI normalizes the `DE-` prefix away (`DE-AC02-05CH11231` → `AC02-05CH11231`); an unrecognized number raises `ValueError`. Do **not** run it on non-DOE awards (`CN_NONDOE`, e.g. `EDCBEE`) — the validator rejects those by design. |
-| `resolve_sponsor_organization(name)` | Confirm a SPONSOR org name against the sponsor authority, returning the canonical spelling. |
-| `resolve_research_organization(name)` | Confirm a RESEARCHING org name against the research authority. A short name resolves to the fuller canonical form (e.g. `"Lawrence Berkeley National Laboratory"` → `"Lawrence Berkeley National Laboratory (LBNL), Berkeley, CA (United States)"`). |
+| `resolve_organization(name, kind)` | Confirm an org name against the `"sponsor"` or `"research"` authority, returning the canonical spelling. Matching ignores case and tries an exact match, then a prefix, then a substring; no match or more than one raises `ValueError`. A short name resolves to the fuller canonical form (e.g. `"Lawrence Berkeley National Laboratory"` → `"Lawrence Berkeley National Laboratory (LBNL), Berkeley, CA (United States)"`). |
 
 ## Tests
 
