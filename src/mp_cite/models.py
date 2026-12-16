@@ -160,8 +160,8 @@ def validate_site_unique_id(
         ``value`` unchanged when valid.
 
     Raises:
-        ValueError: If ``value`` is empty, malformed for its prefix, or in a namespace
-            not in ``allowed``.
+        ValueError: If ``value`` is empty, longer than `MAX_SITE_UNIQUE_ID_LEN`, malformed
+            for its prefix, or in a namespace not in ``allowed``.
     """
     allowed = frozenset(allowed) if allowed is not None else _ALL_NAMESPACES
 
@@ -306,7 +306,7 @@ class ContribsDoiRequest(Record):
     product_type: str = Field(default="DA")
     # --- Required ---
     title: str  # MPContribs project title
-    site_url: str  # per-contribution landing page
+    site_url: str  # the project's landing page
     persons: list[Person]  # AUTHORs + one RELEASE (+ optional CONTACT)
     organizations: list[Organization]  # funders as SPONSOR orgs
     description: str  # MPContribs project description
@@ -459,7 +459,7 @@ class RecordUpdate(BaseModel):
     """Fields to set on an existing record in a revision (see `OstiClient.update_record`).
 
     Only the fields you set are sent; unset fields are left as they are on the record. A
-    list field set here **replaces the whole list** (E-Link's PATCH replaces child arrays),
+    field set to ``None`` explicitly counts as set and is sent as null. A list field set here **replaces the whole list** (E-Link's PATCH replaces child arrays),
     so pass the complete list -- or use `RecordAppend` to add items to it instead.
     Unknown field names are rejected.
     """

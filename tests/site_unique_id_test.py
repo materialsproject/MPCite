@@ -1,4 +1,4 @@
-"""Tests for the site_unique_id contract (mp_cite.site_id)."""
+"""Tests for the site_unique_id contract (mp_cite.models)."""
 
 import base64
 import hashlib

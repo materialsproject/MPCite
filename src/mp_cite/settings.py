@@ -13,7 +13,7 @@ REVIEW_ENDPOINT = "https://review.osti.gov/elink2api/"
 class ElinkSettings(BaseSettings):
     """E-Link connection settings sourced from the environment.
 
-    Values are read from environment variables prefixed with ``ELINK_``.
+    Values are read from variables prefixed with ``ELINK_`` in the environment.
 
     Attributes:
         review_api_token: Bearer token for the E-Link review environment, from
@@ -53,7 +53,7 @@ def get_elink_client(
 
     Returns:
         A configured :class:`elinkapi.Elink` client. The token may be ``None`` when
-        the corresponding environment variable is unset; E-Link calls will then fail
+        the corresponding setting is unset; E-Link calls will then fail
         with an auth error, which surfaces the missing-configuration problem clearly.
     """
     settings = settings or ElinkSettings()

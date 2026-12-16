@@ -166,7 +166,7 @@ class OstiClient:
 
         Args:
             elink: The `elinkapi.Elink` client to operate through. Prefer `for_review`
-            or `for_production` unless you need to supply a custom client (e.g. in tests).
+                or `for_production` unless you need to supply a custom client (e.g. in tests).
         """
         self.elink: Elink = elink
 
@@ -200,6 +200,7 @@ class OstiClient:
 
     @property
     def target(self) -> str:
+        """Base URL of the E-Link API this client talks to."""
         return self.elink.target
 
     def query_records(self, **params: Any) -> Query:
@@ -211,8 +212,9 @@ class OstiClient:
                 iterates all accessible records.
 
         Returns:
-            An iterable :class:`elinkapi.query.Query` yielding a page of
-            :class:`~elinkapi.record.RecordResponse` values at a time.
+            An iterable :class:`elinkapi.query.Query` yielding one
+            :class:`~elinkapi.record.RecordResponse` at a time, fetching further pages as
+            needed.
         """
         return self.elink.query_records(**params)
 
@@ -248,9 +250,13 @@ class OstiClient:
         """Return the existing record for ``record``'s ``site_unique_id``, or create it.
 
         Looks E-Link up by the record's ``site_unique_id`` and, only if nothing is there,
-        submits the record. ``site_unique_id`` is expected to be namespaced per system
-        (e.g. ``core-sub:{submission_uuid}``, ``contribs:{project_id}``, or a plain ``mp-id``)
-        so lookups cannot collide across the systems sharing the OSTI account.
+        submits the record. ``site_unique_id`` must be namespaced per system
+        (``core-sub:<base32>``, ``contribs:<base32>``, or a bare material id such as
+        ``mp-149``) so lookups cannot collide across the systems sharing the OSTI account.
+        Build it with `core_submission_site_id`, `contribs_site_id` or `material_site_id`.
+
+        If the submission is rejected with a ``409`` because another writer created the
+        record first, that record is looked up and returned instead.
 
         Args:
             record: A fully constructed `elinkapi.Record` whose ``site_unique_id``
@@ -260,15 +266,16 @@ class OstiClient:
                 existing record is found.
 
         Returns:
-            The existing record if exactly one matches ``site_unique_id``, otherwise the
-            response for the record just created.
+            The existing record if exactly one matches ``site_unique_id`` (including one
+            found after a ``409``), otherwise the response for the record just created.
 
         Raises:
             ValueError: If ``record.site_unique_id`` is unset, empty, or not a
-                well-formed namespaced id (see :func:`mp_cite.site_id.validate_site_unique_id`).
+                well-formed namespaced id (see :func:`mp_cite.models.validate_site_unique_id`).
             RuntimeError: If more than one record already matches ``site_unique_id`` (the
                 namespacing scheme is meant to make this impossible, so it signals a data
-                problem rather than a normal outcome).
+                problem rather than a normal outcome), or if the submission returned ``409``
+                but the follow-up lookup did not find exactly one match.
         """
         # TODO: remove when elinkapi is updated
         if record.site_unique_id is None:

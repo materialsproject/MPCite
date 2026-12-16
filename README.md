@@ -12,7 +12,7 @@ uv sync      # or: pip install -e .
 
 ## Configure
 
-Credentials are read from the environment (or a `.env`), prefixed `ELINK_`:
+Credentials are read from the environment, prefixed with `ELINK_`.
 
 | Variable | Purpose |
 |---|---|
@@ -163,4 +163,4 @@ Read-only helpers that check a record's values against OSTI's authority/validati
 uv run pytest
 ```
 
-Live tests run against the E-Link review environment when `ELINK_REVIEW_API_TOKEN` is set, and are skipped otherwise. They create draft records and delete them. Set `ELINK_RUN_RELEASE_TESTS=1` to also run the tests that submit records for release (the release-and-revise test can take about 10 minutes).
+Live tests run against the E-Link review environment when `ELINK_REVIEW_API_TOKEN` is set in the environment and are skipped otherwise. Set `ELINK_RUN_RELEASE_TESTS=1` to also run the tests that submit records for release (the release-and-revise test can take about 10 minutes).

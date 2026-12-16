@@ -8,8 +8,9 @@ from mp_cite.settings import ElinkSettings, get_elink_client
 def elink_review_client():
     """Raw review-environment Elink client.
 
-    Skips the dependent test when ``ELINK_REVIEW_API_TOKEN`` is unset so the offline
-    suite (model + core-logic tests) still runs without credentials.
+    Skips the dependent test when ``ELINK_REVIEW_API_TOKEN`` is set in neither the
+    environment nor ``.env``, so the offline suite (model + core-logic tests) still runs
+    without credentials.
 
     Returns:
         A :class:`elinkapi.Elink` client pointed at the review environment.
