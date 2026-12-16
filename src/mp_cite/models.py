@@ -482,7 +482,9 @@ class RecordAppend(BaseModel):
 
     Items the record already holds are skipped, so a retried append never adds an item
     twice. The append is done by the server (JSON Patch ``/field/-``), so it cannot
-    overwrite items another writer added in the meantime. Unknown field names are rejected.
+    overwrite items another writer added in the meantime. The exception is a list that was
+    empty when the record was fetched: it has to be created, so the whole field is set.
+    Unknown field names are rejected.
     """
 
     model_config = ConfigDict(extra="forbid")

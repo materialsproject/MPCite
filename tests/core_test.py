@@ -450,7 +450,7 @@ def test_append_matches_items_ignoring_server_filled_fields():
     OstiClient(elink).append_to_record(
         7,
         RecordAppend(persons=[Person(type="AUTHOR", last_name="Doe")]),
-        state="submit",
+        state="save",
     )
 
     assert elink.patch_calls == []  # nothing new to append; no empty revision
@@ -572,6 +572,126 @@ def test_without_edit_reason_skips_when_values_already_held():
     OstiClient(elink).update_record(7, RecordUpdate(description="X"), state="submit")
 
     assert elink.patch_calls == []  # nothing to change; no duplicate revision
+
+
+@pytest.mark.parametrize(
+    ("status", "state", "edit_reason"),
+    [
+        ("SA", "submit", None),  # a draft is submitted
+        ("SA", "submit", "pub-1"),
+        ("SF", "submit", None),  # a failed record with no publish id is resubmitted
+        ("SX", "submit", None),
+        ("SV", "save", None),
+        ("SV", "save", "pub-1"),
+    ],
+)
+def test_patches_when_only_the_state_differs(status, state, edit_reason):
+    # Values and edit_reason are already on the record, but it is not in the requested
+    # state: skipping would silently ignore ``state``. (A failed record whose exact publish
+    # already ran is handled separately -- see test_failed_record_unchanged_raises.)
+    record = _real_record(
+        workflow_status=status, description="X", edit_reason="pub-1", revision=1
+    )
+    elink = _FakeElink(single_record=record, revisions={1: record})
+
+    OstiClient(elink).update_record(
+        7, RecordUpdate(description="X"), state=state, edit_reason=edit_reason
+    )
+
+    assert [call[2] for call in elink.patch_calls] == [state]
+
+
+@pytest.mark.parametrize("status", ["SF", "SX"])
+def test_failed_record_unchanged_raises(status):
+    # The exact publish already ran and failed: content already applied and this edit_reason
+    # is on a revision. Resubmitting the identical record would only reproduce the failure, so
+    # raise rather than make another doomed revision on every retry.
+    record = _real_record(
+        workflow_status=status,
+        description="X",
+        edit_reason="pub-1",
+        revision=1,
+        audit_logs=[
+            AuditLog(
+                messages=["bad sponsor"],
+                status="F",
+                type="V",
+                audit_date=datetime(2026, 2, 1),
+            ),
+        ],
+    )
+    elink = _FakeElink(single_record=record, revisions={1: record})
+
+    with pytest.raises(OstiReleaseFailed) as exc:
+        OstiClient(elink).update_record(
+            7, RecordUpdate(description="X"), state="submit", edit_reason="pub-1"
+        )
+
+    assert exc.value.status == status
+    assert exc.value.message == "bad sponsor"  # carries E-Link's latest audit text
+    assert elink.patch_calls == []  # no revision attempted
+
+
+@pytest.mark.parametrize("status", ["SF", "SX"])
+def test_failed_record_resubmitted_when_content_changed(status):
+    # A genuine fix: the record failed, but the new value is not yet applied. Resubmit it.
+    record = _real_record(
+        workflow_status=status, description="old", edit_reason="pub-1", revision=1
+    )
+    elink = _FakeElink(single_record=record, revisions={1: record})
+
+    OstiClient(elink).update_record(
+        7, RecordUpdate(description="new"), state="submit", edit_reason="pub-1"
+    )
+
+    assert [call[2] for call in elink.patch_calls] == ["submit"]
+
+
+@pytest.mark.parametrize("status", ["SF", "SX"])
+def test_failed_record_resubmitted_for_new_publish(status):
+    # Same content, but a publish id not yet on any revision -> a fresh attempt, so resubmit.
+    record = _real_record(
+        workflow_status=status, description="X", edit_reason="pub-1", revision=1
+    )
+    elink = _FakeElink(single_record=record, revisions={1: record})
+
+    OstiClient(elink).update_record(
+        7, RecordUpdate(description="X"), state="submit", edit_reason="pub-2"
+    )
+
+    assert [call[2] for call in elink.patch_calls] == ["submit"]
+
+
+def test_edit_reason_only_submits_draft_already_carrying_it():
+    record = _real_record(workflow_status="SA", edit_reason="pub-1")
+    elink = _FakeElink(single_record=record)
+
+    OstiClient(elink).update_record(7, state="submit", edit_reason="pub-1")
+
+    assert [call[2] for call in elink.patch_calls] == ["submit"]
+
+
+def test_append_of_held_item_submits_draft_without_adding_it_again():
+    record = _real_record(workflow_status="SA", keywords=["a"])
+    elink = _FakeElink(single_record=record)
+
+    OstiClient(elink).append_to_record(7, RecordAppend(keywords=["a"]), state="submit")
+
+    assert elink.patch_calls == [(7, [], "submit")]
+
+
+@pytest.mark.parametrize(
+    ("status", "state"), [("SA", "save"), ("SV", "submit"), ("R", "submit")]
+)
+def test_skips_when_state_is_already_reached(status, state):
+    record = _real_record(workflow_status=status, description="X", edit_reason="pub-1")
+    elink = _FakeElink(single_record=record)
+
+    OstiClient(elink).update_record(
+        7, RecordUpdate(description="X"), state=state, edit_reason="pub-1"
+    )
+
+    assert elink.patch_calls == []
 
 
 def test_skip_returns_record_response_for_plain_record():

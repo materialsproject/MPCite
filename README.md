@@ -111,13 +111,15 @@ Release is asynchronous. `release_status(osti_id)` checks once, without waiting,
 `update_record` is the one way to revise a record. It sends a single JSON Patch, so one call makes at most one revision:
 
 - `changes=RecordUpdate(...)` sets fields. Only the fields you set are sent, and a list field you set **replaces** the whole list.
-- `append=RecordAppend(...)` adds items to the end of list fields. Items the record already holds are skipped. The server does the append (`/field/-`), so items another writer added in the meantime are kept. `append_to_record(...)` is shorthand.
-- `state` is **required**: `"submit"` sends the revision on for release (a revision of a released record needs it to go live), `"save"` keeps a draft. `"save"` is refused on a released record. With no changes, the call only moves the record to `state`.
+- `append=RecordAppend(...)` adds items to the end of list fields. Items the record already holds are skipped. The server does the append (`/field/-`), so items another writer added in the meantime are kept (unless the list was empty when fetched, in which case the whole field is set). `append_to_record(...)` is shorthand.
+- `state` is **required**: `"submit"` sends the revision on for release (a revision of a released record needs it to go live), `"save"` keeps a draft. `"save"` is refused on a released record. With no changes or appended items, the call only moves the record to `state`.
 - The record is fetched first, and the update is refused while it is mid-release (`SR`/`SO`).
 
 Unknown field names in `RecordUpdate`/`RecordAppend` raise a validation error.
 
-**Retries never stack duplicate revisions.** If the record already holds every value and appended item, the PATCH is skipped. With `edit_reason` (your pipeline's publish id) it is skipped only once some revision carries that `edit_reason`. The current revision is checked first, and older ones are fetched newest-first only when needed. Otherwise a revision tagged with it is made, so every publish shows up in OSTI's history. E-Link rewrites ORCIDs (no hyphens) and ROR ids (bare) on write, and the comparison allows for that.
+**Retries never stack duplicate revisions.** If the record is already in the requested `state` and holds every value and appended item, the PATCH is skipped. With `edit_reason` (your pipeline's publish id) it is skipped only once some revision carries that `edit_reason`. The current revision is checked first, and older ones are fetched newest-first only when needed. Otherwise a revision tagged with it is made, so every publish shows up in OSTI's history. E-Link rewrites ORCIDs (no hyphens) and ROR ids (bare) on write, and the comparison allows for that.
+
+"In the requested state" means `SA` for `"save"`, and `SV` or `R` for `"submit"`. So `state="submit"` always submits a draft, and resubmits a record that failed validation or release (`SF`/`SX`), even if its values are unchanged.
 
 ```python
 from mp_cite import RecordAppend, RecordUpdate, RelatedIdentifier

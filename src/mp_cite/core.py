@@ -42,6 +42,17 @@ _TRANSIENT_STATUSES: frozenset[str] = frozenset(
     }
 )
 
+# Settled statuses in which a record is already where ``state`` would put it. A failed record
+# ("SF"/"SX") satisfies neither, so it is resubmitted, unless this exact publish already failed.
+_STATE_REACHED: dict[str, frozenset[str]] = {
+    "save": frozenset({WorkflowStatus.Saved.value}),  # "SA"
+    "submit": frozenset(
+        {
+            WorkflowStatus.Validated.value,  # "SV"
+            WorkflowStatus.Released.value,  # "R"
+        }
+    ),
+}
 
 # Statuses from which a record may still be released; ``release_status`` reports them as pending.
 _PENDING_STATUSES: frozenset[str] = frozenset(
@@ -347,7 +358,7 @@ class OstiClient:
             append: Items to add to the end of list fields.
             state: ``"submit"`` or ``"save"``; keyword-only and required.
             edit_reason: Revision reason recorded on the revision, e.g. the pipeline's
-                publish id. Enables the idempotent skip described above.
+                publish id. Changes when the PATCH is skipped, as described above.
 
         Returns:
             The record response for the new revision, or the current record when the
@@ -357,9 +368,13 @@ class OstiClient:
             pydantic.ValidationError: If an argument is missing or does not match its
                 annotation, e.g. a ``state`` other than ``"save"``/``"submit"``. A
                 ``ValueError`` subclass, raised before any request is made.
-            ValueError: If ``state="save"`` is used on a released record, or a field is in
-                both ``changes`` and ``append``.
-            RuntimeError: If the record is mid-release.
+            ValueError: If ``state="save"`` is used on a released record, a field is in
+                both ``changes`` and ``append``, or E-Link returns the record without a
+                ``workflow_status``.
+            RuntimeError: If the record is mid-release (``SR``/``SO``).
+            OstiReleaseFailed: If the record already failed (``SF``/``SX``) and this exact
+                submission -- the same applied content and an ``edit_reason`` already recorded
+                on some revision -- already ran, so resubmitting it would just fail again.
         """
         to_set = changes.model_dump(mode="json", exclude_unset=True) if changes else {}
         to_append = (
@@ -408,11 +423,27 @@ class OstiClient:
         content_applied = not new_items and all(
             _matches(current[field], value) for field, value in to_set.items()
         )
-        if content_applied and (content_requested or edit_reason is not None):
+        state_reached = record.workflow_status in _STATE_REACHED[state]
+        if (
+            state_reached
+            and content_applied
+            and (content_requested or edit_reason is not None)
+        ):
             if edit_reason is None or self._has_edit_reason(
                 osti_id, record, edit_reason
             ):
                 return _as_response(record)
+
+        # Raise if failed record (with the same edit_reason) gets resubmitted
+        if (
+            record.workflow_status in _FAILED_STATUSES
+            and content_applied
+            and edit_reason is not None
+            and self._has_edit_reason(osti_id, record, edit_reason)
+        ):
+            raise OstiReleaseFailed(
+                osti_id, record.workflow_status, _latest_audit_message(record)
+            )
 
         operations: list[dict[str, Any]] = [
             {"op": "add", "path": f"/{field}", "value": value}
@@ -464,6 +495,9 @@ class OstiClient:
 
         Returns:
             As `update_record`.
+
+        Raises:
+            pydantic.ValidationError, ValueError, RuntimeError: As `update_record`.
         """
         return self.update_record(
             osti_id, append=append, state=state, edit_reason=edit_reason
