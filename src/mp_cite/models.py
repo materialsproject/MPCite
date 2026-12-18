@@ -386,8 +386,8 @@ class ContribsDoiRequest(Record):
             related_identifiers: Related works, e.g. ``IsSupplementTo`` publication DOIs.
             keywords: Keywords for the record.
             publication_date: Publication date, set once at first publication. Defaults to
-                today. ``released_to_osti_date`` is set to the same date (the ProgramBook's
-                proposed rule, not yet confirmed).
+                today. ``released_to_osti_date`` is left unset for the releasing consumer to
+                own; pass it through ``overrides`` if a caller needs it.
             **overrides: Any other ``ContribsDoiRequest`` field, e.g.
                 ``doe_funded_flag="N"`` for a non-DOE project.
 
@@ -448,8 +448,10 @@ class ContribsDoiRequest(Record):
             or None,
             "keywords": list(keywords) or None,
             "publication_date": published,
-            # Proposed rule (ProgramBook ARCH-69): first publish date. Unconfirmed with OSTI.
-            "released_to_osti_date": published,
+            # `released_to_osti_date` is deliberately left unset. The ProgramBook (ARCH-69)
+            # proposes the first-publish date, but that rule is unconfirmed with OSTI and the
+            # value is owned by the releasing consumer, not this package. Pass it via
+            # `overrides` if a caller needs to set it explicitly.
         }
         fields.update(overrides)
         return cls(**fields)

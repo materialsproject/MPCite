@@ -1,5 +1,7 @@
 """Offline tests for the DOI record submission templates (no network)."""
 
+from datetime import date
+
 import pytest
 from pydantic import ValidationError
 
@@ -371,9 +373,16 @@ def test_for_project_requires_research_organizations():
 
 def test_for_project_dates_and_optional_lists():
     record = _for_project()
-    assert record.released_to_osti_date == record.publication_date
+    # released_to_osti_date is owned by the releasing consumer, so for_project leaves it unset.
+    assert record.released_to_osti_date is None
     assert record.keywords is None
     assert record.related_identifiers is None
+
+
+def test_for_project_released_to_osti_date_overridable():
+    # A caller that does need it can still set it explicitly via overrides.
+    record = _for_project(released_to_osti_date=date(2025, 1, 2))
+    assert record.released_to_osti_date == date(2025, 1, 2)
 
 
 def test_for_project_overrides():
