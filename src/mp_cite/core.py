@@ -189,6 +189,8 @@ class OstiClient:
                 or `for_production` unless you need to supply a custom client (e.g. in tests).
         """
         self.elink: Elink = elink
+        # Store authority names for the duration of the client so we can avoid repeated requests
+        self._authority_names_cache: dict[str, list[str]] = {}
 
     @classmethod
     def for_review(cls, settings: ElinkSettings | None = None) -> "OstiClient":
@@ -778,6 +780,32 @@ class OstiClient:
         canonical = value[3:] if value[:3].upper() == "DE-" else value
         return canonical
 
+    def _authority_names(self, kind: Literal["sponsor", "research"]) -> list[str]:
+        """Canonical organization names for an E-Link authority list, cached per client.
+
+        ``kind`` selects the endpoint: ``"sponsor"`` fetches
+        ``GET /authority/sponsororganizations`` and ``"research"`` fetches
+        ``GET /authority/researchorganizations``.
+
+        Raises:
+            requests.HTTPError: For a non-success response, including a retried status that
+                persists after the last retry.
+            requests.ConnectionError: If E-Link stays unreachable after the last retry.
+            pydantic.ValidationError: If the response is not a list of ``{code, name}`` entries.
+        """
+        cached = self._authority_names_cache.get(kind)
+        if cached is not None:
+            return cached
+        path = {
+            "sponsor": "authority/sponsororganizations",
+            "research": "authority/researchorganizations",
+        }[kind]
+        response = self._authority_get(path)
+        response.raise_for_status()
+        names = [org.name for org in _AUTHORITY_LIST.validate_python(response.json())]
+        self._authority_names_cache[kind] = names
+        return names
+
     def resolve_organization(
         self, name: str, kind: Literal["sponsor", "research"]
     ) -> str:
@@ -807,15 +835,7 @@ class OstiClient:
                 persists after the last retry.
             requests.ConnectionError: If E-Link stays unreachable after the last retry.
         """
-        path = {
-            "sponsor": "authority/sponsororganizations",
-            "research": "authority/researchorganizations",
-        }[kind]
-        response = self._authority_get(path)
-        response.raise_for_status()
-        candidates = [
-            org.name for org in _AUTHORITY_LIST.validate_python(response.json())
-        ]
+        candidates = self._authority_names(kind)
         wanted = name.strip().casefold()
 
         exact = [c for c in candidates if c.strip().casefold() == wanted]

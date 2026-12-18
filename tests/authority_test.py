@@ -154,6 +154,78 @@ def test_resolve_organization_raises_when_unmatched(monkeypatch):
         _client().resolve_organization("Nonexistent Org", "sponsor")
 
 
+# --- authority-list caching ------------------------------------------------------
+
+
+def _patch_counting_get(monkeypatch, body):
+    """Fake the authority GET, recording every URL it is called with."""
+    urls: list[str] = []
+
+    def fake_get(url, timeout=None):
+        urls.append(url)
+        return _FakeResponse(json_data=body)
+
+    monkeypatch.setattr(core._get_authority_session(), "get", fake_get)
+    return urls
+
+
+def test_resolve_organization_caches_authority_list_per_client(monkeypatch):
+    # The authority list hardly changes, so a client fetches each kind at most once and
+    # reuses it: a batch resolving many records against one client makes one GET per kind.
+    body = [
+        {"code": "SC", "name": "USDOE Office of Science (SC)"},
+        {"code": "BES", "name": "Basic Energy Sciences (BES)"},
+    ]
+    urls = _patch_counting_get(monkeypatch, body)
+    client = _client()
+
+    assert client.resolve_organization("office of science", "sponsor") == (
+        "USDOE Office of Science (SC)"
+    )
+    assert client.resolve_organization("basic energy sciences", "sponsor") == (
+        "Basic Energy Sciences (BES)"
+    )
+    # Second resolve hits the cache, not the network.
+    assert urls == ["https://review.osti.gov/elink2api/authority/sponsororganizations"]
+
+
+def test_resolve_organization_caches_each_kind_separately(monkeypatch):
+    body = [{"code": "SC", "name": "USDOE Office of Science (SC)"}]
+    urls = _patch_counting_get(monkeypatch, body)
+    client = _client()
+
+    client.resolve_organization("office of science", "sponsor")
+    client.resolve_organization("office of science", "research")
+    # sponsor and research are distinct lists, so each is fetched once.
+    assert urls == [
+        "https://review.osti.gov/elink2api/authority/sponsororganizations",
+        "https://review.osti.gov/elink2api/authority/researchorganizations",
+    ]
+
+
+def test_resolve_organization_does_not_cache_failed_fetch(monkeypatch):
+    # A failed fetch must not poison the cache: the next call retries the network.
+    calls = {"n": 0}
+
+    def fake_get(url, timeout=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _FakeResponse(status_code=503)
+        return _FakeResponse(
+            json_data=[{"code": "SC", "name": "USDOE Office of Science"}]
+        )
+
+    monkeypatch.setattr(core._get_authority_session(), "get", fake_get)
+    client = _client()
+
+    with pytest.raises(requests.HTTPError):
+        client.resolve_organization("office of science", "sponsor")
+    assert client.resolve_organization("office of science", "sponsor") == (
+        "USDOE Office of Science"
+    )
+    assert calls["n"] == 2
+
+
 # --- response parsing ------------------------------------------------------------
 
 
