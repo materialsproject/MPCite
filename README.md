@@ -157,6 +157,26 @@ Read-only helpers that check a record's values against OSTI's authority/validati
 | `validate_contract_number(value)` | Validate a DOE contract/award (`CN_DOE`) and return its canonical form. OSTI normalizes the `DE-` prefix away (`DE-AC02-05CH11231` → `AC02-05CH11231`); an unrecognized number raises `ValueError`. Do **not** run it on non-DOE awards (`CN_NONDOE`, e.g. `EDCBEE`) — the validator rejects those by design. |
 | `resolve_organization(name, kind)` | Confirm an org name against the `"sponsor"` or `"research"` authority, returning the canonical spelling. Matching ignores case and tries an exact match, then a prefix, then a substring; no match or more than one raises `ValueError`. A short name resolves to the fuller canonical form (e.g. `"Lawrence Berkeley National Laboratory"` → `"Lawrence Berkeley National Laboratory (LBNL), Berkeley, CA (United States)"`). |
 
+## Logging
+
+The client emits [structlog](https://www.structlog.org/) events at the workflow decisions a pipeline needs to audit after an unsupervised run. `mp_cite` is a library, so it only emits — it never calls `structlog.configure()`. **The application owns rendering, levels and routing** (e.g. wiring structlog through the standard-library `logging` its orchestrator already configures). Unconfigured, structlog's own default renderer applies.
+
+Events are dotted, lower-case names carrying structured key/value context, so they stay greppable and machine-parseable:
+
+| Event | Level | When |
+|---|---|---|
+| `find_or_create.found_existing` | info | An existing record matched `site_unique_id`; nothing created |
+| `find_or_create.created` | info | No match, so a new record was submitted |
+| `find_or_create.adopted_on_conflict` | info | A `409` race was resolved by adopting the record another writer created |
+| `find_or_create.duplicate_matches` / `.conflict_unresolved` | warning | More than one record matches (data problem), or a `409` with no unique follow-up match |
+| `update_record.patched` | info | A revision was sent (`set_fields`, `append_fields`, `operations`, `edit_reason`) |
+| `update_record.skipped` | info | The PATCH was skipped as already-applied (idempotent no-op) |
+| `update_record.revision_walk` | debug | The `edit_reason` history walk, with `revisions_fetched` and `found` |
+| `update_record.resubmit_failed` | warning | A failed record with the same `edit_reason` was about to be resubmitted (raises) |
+| `release_status.released` | info | Released, with `doi` |
+| `release_status.pending` | debug | Still pending (fires on every poll, hence debug) |
+| `release_status.failed` / `.unknown` / `.doi_missing` | warning | Terminal failure, unexpected status, or released without a `doi` |
+
 ## Tests
 
 ```bash
