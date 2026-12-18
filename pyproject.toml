@@ -29,7 +29,7 @@ dev = [
     "pre-commit>=4.2.0",
 ]
 lint = [
-    "mypy>=1.17.1",
+    "ty>=1.0",
     "ruff>=0.12.7",
     "types-requests>=2.32",
 ]
@@ -57,14 +57,11 @@ Issues = "https://github.com/materialsproject/MPCite/issues"
 # and is not importable/collectable under the new package layout.
 testpaths = ["tests"]
 
-[tool.pyright]
-reportUnknownVariableType = false
-reportUnknownArgumentType = false
-reportUnknownMemberType = false
-reportUnknownLambdaType = false
-reportAny = false
-reportExplicitAny = false
-reportImplicitStringConcatenation = false
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.rules]
+incompatible-mutable-override = "ignore"
 
 
 [tool.ruff]
