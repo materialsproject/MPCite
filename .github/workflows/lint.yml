@@ -19,5 +19,11 @@ jobs:
           python-version: "3.12"
           version: "latest"
 
+      - name: Install the project
+        run: uv sync --locked --group lint
+
       - name: Analyzing the code with ruff
-        run: uvx ruff check --output-format=github
+        run: uv run ruff check --output-format=github
+
+      - name: Type-checking the code with ty
+        run: uv run ty check src/ --output-format=github
