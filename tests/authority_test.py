@@ -44,7 +44,7 @@ def _patch_get(monkeypatch, response, capture):
         capture["timeout"] = timeout
         return response
 
-    monkeypatch.setattr(core._AUTHORITY_SESSION, "get", fake_get)
+    monkeypatch.setattr(core._get_authority_session(), "get", fake_get)
 
 
 # --- validate_contract_number -----------------------------------------------------
@@ -173,9 +173,32 @@ def test_resolve_organization_rejects_undocumented_shape(monkeypatch, payload):
 
 
 def test_authority_session_retries_like_elinkapi():
-    retry = core._AUTHORITY_SESSION.get_adapter("https://x").max_retries
+    retry = core._get_authority_session().get_adapter("https://x").max_retries
     assert retry.total == 5
     assert set(retry.status_forcelist) == {408, 500, 502, 503, 504}
+
+
+def test_authority_session_is_thread_local():
+    # A single OstiClient shared across threads must not have two threads touch one
+    # requests.Session, so each thread gets its own; within a thread the session is reused.
+    assert core._get_authority_session() is core._get_authority_session()
+
+    sessions: dict[str, requests.Session] = {}
+
+    def grab(key):
+        sessions[key] = core._get_authority_session()
+
+    worker_a = threading.Thread(target=grab, args=("a",))
+    worker_b = threading.Thread(target=grab, args=("b",))
+    worker_a.start()
+    worker_a.join()
+    worker_b.start()
+    worker_b.join()
+
+    # Distinct threads get distinct sessions, each distinct from the main thread's.
+    assert sessions["a"] is not sessions["b"]
+    assert sessions["a"] is not core._get_authority_session()
+    assert sessions["b"] is not core._get_authority_session()
 
 
 @pytest.fixture

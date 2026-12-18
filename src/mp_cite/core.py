@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 from urllib.parse import quote
@@ -97,7 +98,23 @@ def _authority_session() -> requests.Session:
     return session
 
 
-_AUTHORITY_SESSION = _authority_session()
+_authority_local = threading.local()
+
+
+def _get_authority_session() -> requests.Session:
+    """Return the calling thread's authority session, built lazily on first use.
+
+    Each thread gets its own :class:`requests.Session`, so a
+    single :class:`OstiClient` shared across threads under concurrency never has two threads
+    touch one session concurrently -- which ``requests`` does not guarantee is safe. The
+    authority GETs are stateless and read-only, so nothing is lost by not sharing one session
+    across threads. Retry configuration is identical in every thread (see ``_authority_session``).
+    """
+    session = getattr(_authority_local, "session", None)
+    if session is None:
+        session = _authority_session()
+        _authority_local.session = session
+    return session
 
 
 def _canonical_orcid(value: Any) -> Any:
@@ -640,7 +657,9 @@ class OstiClient:
         if status == WorkflowStatus.Released.value:
             if not getattr(record, "doi", None):
                 log.warning(
-                    "release_status.doi_missing", osti_id=osti_id, workflow_status=status
+                    "release_status.doi_missing",
+                    osti_id=osti_id,
+                    workflow_status=status,
                 )
                 raise OstiDoiMissing(osti_id)
             log.info(
@@ -722,7 +741,7 @@ class OstiClient:
             requests.ConnectionError: If E-Link stays unreachable after the last retry.
         """
         url = f"{self.target.rstrip('/')}/{path}"
-        return _AUTHORITY_SESSION.get(url, timeout=timeout)
+        return _get_authority_session().get(url, timeout=timeout)
 
     def validate_contract_number(self, value: str) -> str:
         """Validate a DOE contract/award number against E-Link and return its canonical form.
