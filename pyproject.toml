@@ -1,16 +1,18 @@
 [project]
 name = "mp-cite"
-version = "0.0.1"
-description = "Add your description here"
+version = "0.1.0"
+description = "MaterialsProject-specific wrapper over OSTI ELink's API client."
 readme = "README.md"
 authors = [
     { name = "The Materials Project", email = "feedback@materialsproject.org" },
     { name = "Hugo Onghai", email = "" },
     { name = "Tyler Mathis", email = "35553152+tsmathis@users.noreply.github.com" },
+    { name = "Brendan Foley", email = "bfoley@lbl.gov" },
 ]
 maintainers = [
     { name = "Tyler Mathis", email = "35553152+tsmathis@users.noreply.github.com" },
     { name = "Patrick Huck", email = "phuck@lbl.gov" },
+    { name = "Brendan Foley", email = "bfoley@lbl.gov" },
 ]
 requires-python = ">=3.11"
 dependencies = [
