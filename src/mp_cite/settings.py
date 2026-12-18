@@ -1,6 +1,11 @@
+from collections.abc import Mapping
 from typing import Annotated, Any, ClassVar
+from urllib.parse import urlencode
 
 from elinkapi import Elink
+from elinkapi.query import Query
+from elinkapi.record import RecordResponse
+from elinkapi.utils import Validation
 from pydantic import PositiveFloat, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from requests import PreparedRequest, Response, Session
@@ -38,20 +43,90 @@ class TimeoutHTTPAdapter(HTTPAdapter):
         self._timeout = timeout
         super().__init__(*args, **kwargs)
 
-    def send(self, request: PreparedRequest, **kwargs: Any) -> Response:
-        """Send ``request``, substituting the default timeout when the caller set none."""
-        if kwargs.get("timeout") is None:
-            kwargs["timeout"] = self._timeout
-        return super().send(request, **kwargs)
+    def send(
+        self,
+        request: PreparedRequest,
+        stream: bool = False,
+        timeout: None | float | tuple[float, float] | tuple[float, None] = None,
+        verify: bool | str = True,
+        cert: None | bytes | str | tuple[bytes | str, bytes | str] = None,
+        proxies: Mapping[str, str] | None = None,
+    ) -> Response:
+        """Send ``request``, substituting the default timeout when the caller set none.
+
+        The signature mirrors :meth:`requests.adapters.HTTPAdapter.send` exactly so the only
+        behavioral change is the ``timeout`` default; every other argument is forwarded
+        unchanged.
+        """
+        return super().send(
+            request,
+            stream=stream,
+            timeout=self._timeout if timeout is None else timeout,
+            verify=verify,
+            cert=cert,
+            proxies=proxies,
+        )
+
+
+class _SessionQuery(Query):
+    """An :class:`elinkapi.query.Query` whose pagination GETs go through a session.
+
+    ``elinkapi``'s ``Query`` pages with a bare `requests.get` without retries or timeouts after
+    the first page. This subclass forces all pages to use the same retry + timeout logic.
+    """
+
+    def __init__(
+        self, response: Response, *, target: str, token: str | None, session: Session
+    ) -> None:
+        self._session = session
+        super().__init__(response, target=target, token=token)
+
+    def _fetch_page(self, path: str) -> None:
+        """Fetch ``path`` through the retrying session and reload this query from it.
+
+        Mirrors the base class's per-page fetch (auth header, response validation, reload)
+        but issues the GET on ``self._session`` rather than the bare module-level
+        ``requests.get``, so the retry policy and timeout apply.
+        """
+        response = self._session.get(
+            f"{self._target}{path}",
+            headers={"Authorization": f"Bearer {self._token}"},
+        )
+        Validation.handle_response(response)
+        self._load(response)
+
+    def __next__(self) -> RecordResponse:
+        try:
+            # ``elinkapi.Query`` declares ``data`` as a method but rebinds it to a list on
+            # each page load, so ``ty`` sees the unbound method, not the runtime list.
+            return self.data.pop(0)  # ty: ignore[missing-attribute]
+        except IndexError:
+            if self.has_next():
+                self._fetch_page(self.next_url)
+                return self.__next__()
+            raise StopIteration from None
+
+    def previous(self) -> "_SessionQuery":
+        if not self.has_previous():
+            raise StopIteration
+        self._fetch_page(self.previous_url)
+        return self
+
+    def reset(self) -> None:
+        if not self.first_url:
+            raise StopIteration
+        self._fetch_page(self.first_url)
 
 
 class _TimeoutElink(Elink):
     """An :class:`elinkapi.Elink` whose every request carries a default timeout.
 
     ``_get_session`` is an ``elinkapi`` internal; overriding it is the single chokepoint for
-    the record CRUD and revision reads, so that is where the timeout is enforced. Two ``elinkapi``
-    paths issue bare ``requests`` calls that bypass the session and so stay unbounded here:
-    ``Query`` pagination (pages 2+ of a ``query_records`` scan) and ``delete_single_media``.
+    the record CRUD and revision reads, so that is where the timeout is enforced. The ``Query``
+    pagination path is handled separately: `query_records` returns a `_SessionQuery` that fetches
+    every page through the session, so pages 2+ carry the retry policy and timeout too. One
+    ``elinkapi`` path still issues a bare ``requests`` call that bypasses the session and so stays
+    unbounded here: ``delete_single_media``.
     """
 
     def __init__(
@@ -74,6 +149,28 @@ class _TimeoutElink(Elink):
                 ),
             )
         return session
+
+    def query_records(self, **kwargs: Any) -> Query:
+        """Query E-Link, paginating through a session that retries and times out every page.
+
+        Reimplements the base class's first-page GET - a handful of stable lines (encode the
+        params, auth header, validate) - so that page 1 and the `_SessionQuery` serving pages
+        2+ share a single `_get_session`. The base method instead returns a plain ``Query`` that
+        fetches later pages with a bare ``requests.get``, bypassing the retry policy and timeout.
+        """
+        session = self._get_session()
+        query_params = f"?{urlencode(kwargs)}" if kwargs else ""
+        # ``self.target`` ends with "/", so build "...elink2api/records" directly rather than
+        # the base class's "...elink2api//records" (both resolve server-side; this is cleaner
+        # and matches how elinkapi's own post/delete build their paths).
+        response = session.get(
+            f"{self.target}records{query_params}",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        Validation.handle_response(response)
+        return _SessionQuery(
+            response, target=self.target, token=self.token, session=session
+        )
 
 
 class ElinkSettings(BaseSettings):
@@ -123,9 +220,10 @@ def get_elink_client(
     Returns:
         A configured :class:`elinkapi.Elink` client. Its session-based calls (record CRUD
         and revision reads) carry ``settings.timeout`` as a default wall-clock timeout (see
-        `TimeoutHTTPAdapter`), on top of ``elinkapi``'s own retry policy; the ``Query``
-        pagination and ``delete_single_media`` paths bypass the session and stay unbounded
-        (see `_TimeoutElink`). The token may be ``None`` when the corresponding setting is
+        `TimeoutHTTPAdapter`), on top of ``elinkapi``'s own retry policy; ``query_records``
+        returns a `_SessionQuery` so every page of a scan carries them too. Only the
+        ``delete_single_media`` path bypasses the session and stays unbounded (see
+        `_TimeoutElink`). The token may be ``None`` when the corresponding setting is
         unset; E-Link calls will then fail with an auth error, which surfaces the
         missing-configuration problem clearly.
     """

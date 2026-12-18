@@ -216,3 +216,146 @@ def test_elink_call_times_out_instead_of_hanging(slow_server):
 
     assert "timed out" in str(excinfo.value).lower()
     assert elapsed < 3.0  # bounded; the server would otherwise hold each attempt for 5s
+
+
+# --- query pagination: retry + timeout reach pages 2+ (M3) -------------------------
+
+# A minimal page-1 record body: just the fields RecordResponse requires.
+_PAGE1_BODY = (
+    b'[{"title": "p1", "site_unique_id": "mp-1", "product_type": "TR"}]'
+)
+_PAGE2_BODY = (
+    b'[{"title": "p2", "site_unique_id": "mp-1", "product_type": "TR"}]'
+)
+
+
+def _paged_server(monkeypatch, page2_handler):
+    """Start a two-page E-Link query server; ``page2_handler`` serves page 2+.
+
+    Page 1 (any ``/records`` GET without ``page=2``) returns one record plus a ``next`` link
+    pointing at ``/elink2api/records?page=2`` and ``x-total-count: 2`` -- the shape elinkapi's
+    ``Query`` paginates on. Requests for page 2 are delegated to ``page2_handler(handler)``,
+    which each test uses to inject a transient failure or a hang. Returns the running server;
+    the caller is responsible for ``client.target`` and teardown via the ``paged_server``
+    fixtures below.
+    """
+    monkeypatch.setattr(Retry, "sleep", lambda self, response=None: None)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if "page=2" in self.path:
+                page2_handler(self)
+                return
+            self.send_response(200)
+            self.send_header("x-total-count", "2")
+            self.send_header("Link", '</elink2api/records?page=2>; rel="next"')
+            self.send_header("Content-Length", str(len(_PAGE1_BODY)))
+            self.end_headers()
+            self.wfile.write(_PAGE1_BODY)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _client_for(server, timeout=30.0):
+    """A review client pointed at the local ``server`` with its ``/elink2api/`` base."""
+    client = get_elink_client(
+        settings=ElinkSettings(review_api_token="x", timeout=timeout)
+    )
+    client.target = f"http://127.0.0.1:{server.server_port}/elink2api/"
+    return client
+
+
+def test_query_records_returns_session_query_with_retry_and_timeout(monkeypatch):
+    """``query_records`` returns a query whose page fetches carry the retry+timeout session.
+
+    The base ``elinkapi`` ``Query`` would advance pages with a bare ``requests.get``; the
+    subclass instead owns a session whose adapters are `TimeoutHTTPAdapter`s that inherit
+    elinkapi's retry policy -- so every page, not just the first, is retried and timed out.
+    """
+
+    def ok_page2(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Length", str(len(_PAGE2_BODY)))
+        handler.end_headers()
+        handler.wfile.write(_PAGE2_BODY)
+
+    server, thread = _paged_server(monkeypatch, ok_page2)
+    try:
+        query = _client_for(server).query_records(site_unique_id="mp-1")
+        assert type(query).__name__ == "_SessionQuery"
+        adapter = query._session.get_adapter("https://x")
+        assert isinstance(adapter, TimeoutHTTPAdapter)
+        assert set(adapter.max_retries.status_forcelist) == {408, 500, 502, 503, 504}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_query_pagination_retries_transient_error_on_page_two(monkeypatch):
+    """A transient 5xx on page 2 is retried (via the session), not raised.
+
+    The base ``Query`` fetches page 2 with a bare ``requests.get`` that has no retry adapter, so
+    this 503 would propagate and abort the scan. Routed through the session, the retry layer
+    rides over it and the full two-record scan completes.
+    """
+    hits = {"n": 0}
+
+    def flaky_page2(handler):
+        hits["n"] += 1
+        if hits["n"] <= 2:  # fail twice, then succeed -- within the total=5 budget
+            handler.send_response(503)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Length", str(len(_PAGE2_BODY)))
+        handler.end_headers()
+        handler.wfile.write(_PAGE2_BODY)
+
+    server, thread = _paged_server(monkeypatch, flaky_page2)
+    try:
+        records = list(_client_for(server).query_records(site_unique_id="mp-1"))
+        ids = [r.title for r in records]
+        assert ids == ["p1", "p2"]  # both pages yielded; page 2 survived the 503s
+        assert hits["n"] == 3  # two failures retried, third succeeded
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_query_pagination_times_out_instead_of_hanging_on_page_two(monkeypatch):
+    """A hung page-2 connection aborts on the timeout rather than blocking the scan forever.
+
+    The base ``Query``'s bare ``requests.get`` for page 2 carries no timeout, so a stalled
+    server would hang the iteration indefinitely. The session's `TimeoutHTTPAdapter` bounds it;
+    the read timeout surfaces as a ``ConnectionError`` once retries exhaust.
+    """
+
+    def hang_page2(handler):
+        time.sleep(5)
+        handler.send_response(200)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    server, thread = _paged_server(monkeypatch, hang_page2)
+    try:
+        query = _client_for(server, timeout=0.1).query_records(site_unique_id="mp-1")
+        start = time.monotonic()
+        with pytest.raises(requests.exceptions.ConnectionError) as excinfo:
+            list(query)
+        elapsed = time.monotonic() - start
+        assert "timed out" in str(excinfo.value).lower()
+        assert elapsed < 3.0  # bounded; the server would otherwise hold each attempt for 5s
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
