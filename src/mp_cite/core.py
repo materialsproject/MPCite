@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 from urllib.parse import quote
 
 import niquests
+import structlog
 from elinkapi.exceptions import ConflictException
 from elinkapi.record import RecordResponse, WorkflowStatus
 from pydantic import TypeAdapter, validate_call
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 
 OstiID: TypeAlias = int
 
+log = structlog.get_logger(__name__)
 
 # Workflow states in which OSTI is actively processing a release, so starting a new
 # revision would race that processing.
@@ -306,11 +308,22 @@ class OstiClient:
 
         matches = self._exact_matches(site_unique_id)
         if len(matches) > 1:
+            log.warning(
+                "find_or_create.duplicate_matches",
+                site_unique_id=site_unique_id,
+                match_count=len(matches),
+                osti_ids=[getattr(m, "osti_id", None) for m in matches],
+            )
             raise RuntimeError(
                 f"{len(matches)} records already match site_unique_id {site_unique_id!r}; "
                 "expected at most one. Resolve the duplicates in E-Link before minting."
             )
         if matches:
+            log.info(
+                "find_or_create.found_existing",
+                site_unique_id=site_unique_id,
+                osti_id=getattr(matches[0], "osti_id", None),
+            )
             return matches[0]
 
         try:
@@ -320,12 +333,28 @@ class OstiClient:
             adopted = self._exact_matches(site_unique_id)
             if len(adopted) == 1:
                 # Another writer created the record between our lookup and POST; adopt theirs.
+                log.info(
+                    "find_or_create.adopted_on_conflict",
+                    site_unique_id=site_unique_id,
+                    osti_id=getattr(adopted[0], "osti_id", None),
+                )
                 return adopted[0]
+            log.warning(
+                "find_or_create.conflict_unresolved",
+                site_unique_id=site_unique_id,
+                match_count=len(adopted),
+            )
             raise RuntimeError(
                 f"POST for site_unique_id {site_unique_id!r} returned 409, but the follow-up "
                 f"lookup found {len(adopted)} exact matches (expected exactly one). Resolve "
                 "the state in E-Link before retrying."
             ) from None
+        log.info(
+            "find_or_create.created",
+            site_unique_id=site_unique_id,
+            osti_id=getattr(created, "osti_id", None),
+            state=state,
+        )
         return created
 
     def _exact_matches(self, site_unique_id: str) -> list[RecordResponse]:
@@ -464,6 +493,13 @@ class OstiClient:
             ):
                 # Idempotent no-op: the record is already in ``state`` with this content
                 # (and ``edit_reason``), so skipping avoids stacking a redundant revision.
+                log.info(
+                    "update_record.skipped",
+                    osti_id=osti_id,
+                    state=state,
+                    workflow_status=record.workflow_status,
+                    edit_reason=edit_reason,
+                )
                 return _as_response(record)
 
         # Raise if failed record (with the same edit_reason) gets resubmitted
@@ -473,6 +509,12 @@ class OstiClient:
             and edit_reason is not None
             and self._has_edit_reason(osti_id, record, edit_reason)
         ):
+            log.warning(
+                "update_record.resubmit_failed",
+                osti_id=osti_id,
+                workflow_status=record.workflow_status,
+                edit_reason=edit_reason,
+            )
             raise OstiReleaseFailed(
                 osti_id, record.workflow_status, _latest_audit_message(record)
             )
@@ -497,6 +539,16 @@ class OstiClient:
                 {"op": "add", "path": "/edit_reason", "value": edit_reason}
             )
 
+        log.info(
+            "update_record.patched",
+            osti_id=osti_id,
+            state=state,
+            workflow_status=record.workflow_status,
+            edit_reason=edit_reason,
+            set_fields=sorted(to_set),
+            append_fields=sorted(new_items),
+            operations=len(operations),
+        )
         return self.elink.patch_json(osti_id, operations, state=state)
 
     def append_to_record(
@@ -549,6 +601,14 @@ class OstiClient:
             Whether any revision carries ``edit_reason``.
         """
         if getattr(record, "edit_reason", None) == edit_reason:
+            log.debug(
+                "update_record.revision_walk",
+                osti_id=osti_id,
+                edit_reason=edit_reason,
+                found=True,
+                revisions_fetched=0,
+                source="current",
+            )
             return True
         current_revision = getattr(record, "revision", None)
         numbers = sorted(
@@ -565,6 +625,15 @@ class OstiClient:
             if getattr(past, "edit_reason", None) == edit_reason:
                 found = True
                 break
+        log.debug(
+            "update_record.revision_walk",
+            osti_id=osti_id,
+            edit_reason=edit_reason,
+            found=found,
+            revisions_fetched=fetched,
+            revisions_total=len(numbers),
+            source="history",
+        )
         return found
 
     def release_status(self, osti_id: OstiID) -> RecordResponse:
@@ -590,12 +659,28 @@ class OstiClient:
         status = record.workflow_status
         if status == WorkflowStatus.Released.value:
             if not getattr(record, "doi", None):
+                log.warning(
+                    "release_status.doi_missing",
+                    osti_id=osti_id,
+                    workflow_status=status,
+                )
                 raise OstiDoiMissing(osti_id)
+            log.info(
+                "release_status.released",
+                osti_id=osti_id,
+                doi=getattr(record, "doi", None),
+            )
             return _as_response(record)
         if status in _PENDING_STATUSES:
+            # Logged at debug: a polling caller hits this on every attempt until release.
+            log.debug("release_status.pending", osti_id=osti_id, workflow_status=status)
             raise OstiReleasePending(osti_id, status)
         if status in _FAILED_STATUSES:
+            log.warning(
+                "release_status.failed", osti_id=osti_id, workflow_status=status
+            )
             raise OstiReleaseFailed(osti_id, status, _latest_audit_message(record))
+        log.warning("release_status.unknown", osti_id=osti_id, workflow_status=status)
         raise OstiUnknownStatus(osti_id, status)
 
     def wait_for_release(
