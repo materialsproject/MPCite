@@ -1,4 +1,5 @@
 from __future__ import annotations
+import http
 
 import threading
 import time
@@ -769,7 +770,7 @@ class OstiClient:
             requests.ConnectionError: If E-Link stays unreachable after the last retry.
         """
         response = self._authority_get(f"validation/contract/{quote(value, safe='')}")
-        if response.status_code == requests.codes.bad_request:
+        if response.status_code == http.HTTPStatus.BAD_REQUEST:
             raise ValueError(
                 f"OSTI does not recognize contract number {value!r} (400 from the contract "
                 "validator). Note CN_NONDOE awards such as EDCBEE are rejected here by design."
