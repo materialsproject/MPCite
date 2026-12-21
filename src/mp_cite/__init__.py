@@ -1,3 +1,11 @@
+from elinkapi import (
+    Affiliation,
+    Identifier,
+    Organization,
+    Person,
+    RelatedIdentifier,
+)
+
 from mp_cite.errors import (
     BadRequestException,
     ConflictException,
@@ -9,6 +17,12 @@ from mp_cite.errors import (
     OstiUnknownStatus,
 )
 from mp_cite.models import (
+    MP_SPONSOR_IDENTIFIERS,
+    MP_SPONSOR_NAME,
+    ContribsDoiRequest,
+    MinimumDARecord,
+    RecordAppend,
+    RecordUpdate,
     contribs_site_id,
     core_submission_site_id,
     material_site_id,
@@ -16,6 +30,12 @@ from mp_cite.models import (
 )
 
 __all__ = [
+    "MP_SPONSOR_NAME",
+    "MP_SPONSOR_IDENTIFIERS",
+    "MinimumDARecord",
+    "ContribsDoiRequest",
+    "RecordUpdate",
+    "RecordAppend",
     "OstiError",
     "OstiReleasePending",
     "OstiReleaseFailed",
@@ -28,4 +48,9 @@ __all__ = [
     "core_submission_site_id",
     "contribs_site_id",
     "material_site_id",
+    "Person",
+    "Organization",
+    "Affiliation",
+    "Identifier",
+    "RelatedIdentifier",
 ]
