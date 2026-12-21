@@ -1,22 +1,26 @@
 [project]
 name = "mp-cite"
-version = "0.0.1"
-description = "Add your description here"
+version = "0.1.0"
+description = "MaterialsProject-specific wrapper over OSTI ELink's API client."
 readme = "README.md"
 authors = [
     { name = "The Materials Project", email = "feedback@materialsproject.org" },
     { name = "Hugo Onghai", email = "" },
     { name = "Tyler Mathis", email = "35553152+tsmathis@users.noreply.github.com" },
+    { name = "Brendan Foley", email = "bfoley@lbl.gov" },
 ]
 maintainers = [
     { name = "Tyler Mathis", email = "35553152+tsmathis@users.noreply.github.com" },
     { name = "Patrick Huck", email = "phuck@lbl.gov" },
+    { name = "Brendan Foley", email = "bfoley@lbl.gov" },
 ]
 requires-python = ">=3.11"
 dependencies = [
-    "elinkapi>=0.4.9",
+    "elinkapi>=0.5.6",
     "pydantic>=2.11.7",
-    "pymongo>=4.13.2",
+    "pydantic-settings>=2.16.3",
+    "niquests>=3.11",
+    "structlog>=24.1",
 ]
 
 [dependency-groups]
@@ -25,7 +29,7 @@ dev = [
     "pre-commit>=4.2.0",
 ]
 lint = [
-    "mypy>=1.17.1",
+    "ty>=1.0",
     "ruff>=0.12.7",
 ]
 docs = [
@@ -47,6 +51,18 @@ packages = ["src/mp_cite"]
 Homepage = "https://github.com/materialsproject/MPCite"
 Issues = "https://github.com/materialsproject/MPCite/issues"
 
+[tool.pytest.ini_options]
+# Only collect the current test suite; the `legacy` tree is kept for reference
+# and is not importable/collectable under the new package layout.
+testpaths = ["tests"]
+
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.rules]
+incompatible-mutable-override = "ignore"
+
+
 [tool.ruff]
 # Exclude a variety of commonly ignored directories.
 exclude = [
@@ -64,7 +80,7 @@ indent-width = 4
 # Unlike Flake8, Ruff doesn't enable pycodestyle warnings (`W`) or
 # McCabe complexity (`C901`) by default.
 select = ["E4", "E7", "E9", "F"]
-ignore = []
+ignore = ["F841"]
 
 # Allow fix for all enabled rules (when `--fix`) is provided.
 fixable = ["ALL"]
