@@ -1,11 +1,17 @@
 from __future__ import annotations
+import http
 
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from urllib.parse import quote
 
+import niquests
 from elinkapi.exceptions import ConflictException
 from elinkapi.record import RecordResponse, WorkflowStatus
-from pydantic import validate_call
+from pydantic import TypeAdapter, validate_call
+from niquests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from mp_cite.errors import (
     OstiDoiMissing,
@@ -14,6 +20,7 @@ from mp_cite.errors import (
     OstiUnknownStatus,
 )
 from mp_cite.models import (
+    OrganizationAuthority,
     RecordAppend,
     RecordUpdate,
     validate_site_unique_id,
@@ -66,12 +73,47 @@ _FAILED_STATUSES: frozenset[str] = frozenset(
     }
 )
 
+_AUTHORITY_LIST = TypeAdapter(list[OrganizationAuthority])
 
 
+def _authority_session() -> niquests.Session:
+    """A session for the read-only authority endpoints, with retries.
+
+    Retries the same statuses, as many times, as elinkapi's own session. Unlike elinkapi's,
+    it returns the last response once retries run out (``raise_on_status=False``) instead of
+    raising ``niquests.exceptions.RetryError``, so callers see the real HTTP status.
+    """
+    session = niquests.Session()
+    adapter = HTTPAdapter(
+        max_retries=Retry(
+            total=5,
+            backoff_factor=1,
+            status_forcelist=[408, 500, 502, 503, 504],
+            raise_on_status=False,
+        )
+    )
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
 
+_authority_local = threading.local()
 
 
+def _get_authority_session() -> niquests.Session:
+    """Return the calling thread's authority session, built lazily on first use.
+
+    Each thread gets its own :class:`niquests.Session`, so a
+    single :class:`OstiClient` shared across threads under concurrency never has two threads
+    touch one session concurrently -- which ``niquests`` does not guarantee is safe. The
+    authority GETs are stateless and read-only, so nothing is lost by not sharing one session
+    across threads. Retry configuration is identical in every thread (see ``_authority_session``).
+    """
+    session = getattr(_authority_local, "session", None)
+    if session is None:
+        session = _authority_session()
+        _authority_local.session = session
+    return session
 
 
 def _canonical_orcid(value: Any) -> Any:
@@ -147,6 +189,7 @@ class OstiClient:
         """
         self.elink: Elink = elink
         # Store authority names for the duration of the client so we can avoid repeated requests
+        self._authority_names_cache: dict[str, list[str]] = {}
 
     @classmethod
     def for_review(cls, settings: ElinkSettings | None = None) -> "OstiClient":
@@ -597,9 +640,146 @@ class OstiClient:
         """
         self.elink.delete_record(osti_id, reason)
 
+    def _authority_get(self, path: str, *, timeout: float = 30.0) -> niquests.Response:
+        """GET a read-only E-Link authority/validation endpoint relative to ``self.target``.
 
+        Retries ``408``, ``500``, ``502``, ``503`` and ``504`` responses and connection
+        failures up to 5 times, with backoff.
 
+        Args:
+            path: Path under the E-Link API base (e.g. ``"validation/contract/<value>"``),
+                without a leading slash.
+            timeout: Timeout in seconds for each attempt.
 
+        Returns:
+            The raw :class:`niquests.Response`, including a retried status that persists after
+            the last retry.
+
+        Raises:
+            niquests.ConnectionError: If E-Link stays unreachable after the last retry.
+        """
+        url = f"{self.target.rstrip('/')}/{path}"
+        return _get_authority_session().get(url, timeout=timeout)
+
+    def validate_contract_number(self, value: str) -> str:
+        """Validate a DOE contract/award number against E-Link and return its canonical form.
+
+        Calls ``GET /validation/contract/{value}``. E-Link normalizes the ``DE-`` prefix away,
+        so ``DE-AC02-05CH11231`` validates to the canonical ``AC02-05CH11231``. A ``400`` means
+        the number is not recognized.
+
+        This applies to ``CN_DOE`` values only. It must not be run on non-DOE award numbers
+        (``CN_NONDOE``, e.g. the ``EDCBEE`` platform award), which the contract validator
+        rejects with ``400`` by design.
+
+        Args:
+            value: The contract/award number, with or without the ``DE-`` prefix.
+
+        Returns:
+            The canonical contract number (the ``DE-`` prefix removed).
+
+        Raises:
+            ValueError: If E-Link does not recognize the number (HTTP ``400``).
+            niquests.HTTPError: For other non-success responses, including a retried status
+                that persists after the last retry.
+            niquests.ConnectionError: If E-Link stays unreachable after the last retry.
+        """
+        response = self._authority_get(f"validation/contract/{quote(value, safe='')}")
+        if response.status_code == http.HTTPStatus.BAD_REQUEST:
+            raise ValueError(
+                f"OSTI does not recognize contract number {value!r} (400 from the contract "
+                "validator). Note CN_NONDOE awards such as EDCBEE are rejected here by design."
+            )
+        response.raise_for_status()
+        # The one documented normalization is dropping a leading ``DE-``; apply it so the
+        # returned value is the canonical contract number to write on the record.
+        canonical = value[3:] if value[:3].upper() == "DE-" else value
+        return canonical
+
+    def _authority_names(self, kind: Literal["sponsor", "research"]) -> list[str]:
+        """Canonical organization names for an E-Link authority list, cached per client.
+
+        ``kind`` selects the endpoint: ``"sponsor"`` fetches
+        ``GET /authority/sponsororganizations`` and ``"research"`` fetches
+        ``GET /authority/researchorganizations``.
+
+        Raises:
+            niquests.HTTPError: For a non-success response, including a retried status that
+                persists after the last retry.
+            niquests.ConnectionError: If E-Link stays unreachable after the last retry.
+            pydantic.ValidationError: If the response is not a list of ``{code, name}`` entries.
+        """
+        cached = self._authority_names_cache.get(kind)
+        if cached is not None:
+            return cached
+        path = {
+            "sponsor": "authority/sponsororganizations",
+            "research": "authority/researchorganizations",
+        }[kind]
+        response = self._authority_get(path)
+        response.raise_for_status()
+        names = [org.name for org in _AUTHORITY_LIST.validate_python(response.json())]
+        self._authority_names_cache[kind] = names
+        return names
+
+    def resolve_organization(
+        self, name: str, kind: Literal["sponsor", "research"]
+    ) -> str:
+        """Confirm an organization ``name`` against an E-Link authority list.
+
+        ``kind`` selects the authority: ``"sponsor"`` queries
+        ``GET /authority/sponsororganizations`` (a SPONSOR org) and ``"research"`` queries
+        ``GET /authority/researchorganizations`` (a RESEARCHING org). Matching ignores case
+        and surrounding whitespace, and tries three rules in order: an exact match, a name
+        that starts with ``name``, then a name that contains it. The first rule with any match
+        decides; if it matches more than one name, that is an error rather than a reason to try
+        the next rule.
+
+        Args:
+            name: The organization name to resolve.
+            kind: Which authority to resolve against.
+
+        Returns:
+            The canonical organization name as E-Link spells it.
+
+        Raises:
+            ValueError: If no authoritative organization matches ``name``, or more than one
+                does.
+            pydantic.ValidationError: If the response is not a list of ``{code, name}``
+                entries. A ``ValueError`` subclass.
+            niquests.HTTPError: For a non-success response, including a retried status that
+                persists after the last retry.
+            niquests.ConnectionError: If E-Link stays unreachable after the last retry.
+        """
+        candidates = self._authority_names(kind)
+        wanted = name.strip().casefold()
+
+        exact = [c for c in candidates if c.strip().casefold() == wanted]
+        if len(exact) > 1:
+            raise ValueError(
+                f"{name!r} matches {len(exact)} E-Link {kind} organizations exactly; the "
+                "authority list has a duplicate entry. Resolve it before relying on this name."
+            )
+        if exact:
+            return exact[0]
+
+        for predicate in (
+            lambda c: c.strip().casefold().startswith(wanted),
+            lambda c: wanted in c.strip().casefold(),
+        ):
+            hits = [c for c in candidates if predicate(c)]
+            if len(hits) == 1:
+                return hits[0]
+            if len(hits) > 1:
+                raise ValueError(
+                    f"{name!r} is ambiguous among E-Link {kind} organizations; it matches "
+                    f"{len(hits)} names (e.g. {hits[0]!r}). Supply a more specific name."
+                )
+
+        raise ValueError(
+            f"No E-Link {kind} organization matches {name!r} "
+            f"(checked {len(candidates)} authoritative names)."
+        )
 
 
 def _latest_audit_message(record: Record) -> str | None:
