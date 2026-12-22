@@ -6,6 +6,7 @@ from elinkapi import (
     RelatedIdentifier,
 )
 
+from mp_cite.core import OstiClient
 from mp_cite.errors import (
     BadRequestException,
     ConflictException,
@@ -28,8 +29,13 @@ from mp_cite.models import (
     material_site_id,
     validate_site_unique_id,
 )
+from mp_cite.settings import (
+    ElinkSettings,
+    get_elink_client,
+)
 
 __all__ = [
+    "OstiClient",
     "MP_SPONSOR_NAME",
     "MP_SPONSOR_IDENTIFIERS",
     "MinimumDARecord",
@@ -44,6 +50,8 @@ __all__ = [
     "BadRequestException",
     "ConflictException",
     "ForbiddenException",
+    "get_elink_client",
+    "ElinkSettings",
     "validate_site_unique_id",
     "core_submission_site_id",
     "contribs_site_id",
