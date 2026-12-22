@@ -1,6 +1,6 @@
 from typing import Literal, TypeAlias
 
-import requests
+import niquests
 from elinkapi import Elink
 from elinkapi.record import RecordResponse
 from elinkapi.utils import Validation
@@ -150,7 +150,7 @@ def delete_osti_record(elinkapi: Elink, osti_id: OstiID, reason: str) -> bool:
 
     returns true if deleted successfully, else false, which indicates a bad status_code
     """
-    response = requests.delete(
+    response = niquests.delete(
         f"{elinkapi.target}records/{osti_id}?reason={reason}",
         headers={"Authorization": f"Bearer {elinkapi.token}"},
     )
