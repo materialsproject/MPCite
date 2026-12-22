@@ -42,7 +42,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.sdist]
 include=["src/mp_cite"]
-exclude=["/tests", "/legacy"]
+exclude=["/tests"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mp_cite"]
@@ -52,8 +52,6 @@ Homepage = "https://github.com/materialsproject/MPCite"
 Issues = "https://github.com/materialsproject/MPCite/issues"
 
 [tool.pytest.ini_options]
-# Only collect the current test suite; the `legacy` tree is kept for reference
-# and is not importable/collectable under the new package layout.
 testpaths = ["tests"]
 
 [tool.ty.src]
@@ -66,7 +64,6 @@ incompatible-mutable-override = "ignore"
 [tool.ruff]
 # Exclude a variety of commonly ignored directories.
 exclude = [
-    "legacy",
     "notebooks",
     "uv.lock"
 ]
